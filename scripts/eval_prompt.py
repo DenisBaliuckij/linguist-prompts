@@ -28,6 +28,11 @@ return empty content).
 """
 from __future__ import annotations
 import argparse, json, os, re, subprocess, sys, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import eval_quality  # lemmatization-quality test: execute the produced lemmatizer
+except Exception:  # noqa: BLE001
+    eval_quality = None
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:11434/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3.8:27b-mtp-128k")
@@ -216,6 +221,33 @@ def rubric_signals(prompt_text: str) -> dict:
     }
 
 
+def run_quality(model_output: str, iso) -> dict:
+    """Execute the produced Python lemmatizer and measure lemmatization QUALITY:
+    extract its ```python block, build gold `form -> lemma` cases by inverting the
+    lingua-rules golden paradigms for the language (tests/<iso>), run the lemmatizer
+    over them and report exact-match accuracy. Returns {ran, accuracy, n, detail}."""
+    res = {"ran": False, "accuracy": None, "n": 0, "detail": ""}
+    if eval_quality is None:
+        res["detail"] = "eval_quality module unavailable"; return res
+    if not iso:
+        res["detail"] = "no ISO in prompt"; return res
+    code = eval_quality.extract_python(model_output)
+    if not code:
+        res["detail"] = "no Python lemmatizer produced"; return res
+    if not os.path.isdir(os.path.join(LINGUA_RULES, "tests", iso)):
+        res["detail"] = f"no lingua-rules gold for {iso}"; return res
+    try:
+        gold = eval_quality.build_gold_from_lingua_rules(LINGUA_RULES, iso)
+    except Exception as e:  # noqa: BLE001
+        res["detail"] = f"gold build error: {str(e)[:80]}"; return res
+    if not gold:
+        res["detail"] = f"no gold cases for {iso}"; return res
+    q = eval_quality.score_quality(code, gold)
+    res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
+               detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} lingua-rules gold cases")
+    return res
+
+
 def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
@@ -240,16 +272,24 @@ def score_prompt(path: str) -> dict:
     rep["test"] = test_lemmatizer(blocks, iso) if (blocks and rep["clingo_failed"] == 0) else \
         {"ran": False, "accuracy": None, "detail": "skipped (no valid lemmatizer)"}
     acc = rep["test"].get("accuracy")
-    # score: produced (30) + all blocks valid (25) + rubric signals (20) + test accuracy (25)
+    # NEW: lemmatization-QUALITY test -- execute the produced Python lemmatizer on gold.
+    rep["quality"] = run_quality(out, iso)
+    qacc = rep["quality"].get("accuracy")
+    # score: produced (30) + all blocks valid (25) + rubric signals (20) + accuracy (25).
+    # Accuracy is the Clingo test's when it ran, else the executed-Python quality test's.
     s = 0
     if blocks: s += 30
     if blocks and rep["clingo_failed"] == 0: s += 25
     s += 20 * sum(rep["signals"].values()) // 4
     if acc is not None: s += int(25 * acc)
+    elif qacc is not None: s += int(25 * qacc)
     rep["score"] = s
-    # gate: must produce a valid lemmatizer; when tests ran, accuracy must clear the (configurable) floor.
+    # gate: a valid Clingo lemmatizer, OR an executed Python lemmatizer whose accuracy
+    # clears the (configurable) floor. When tests ran, accuracy must clear the floor.
     min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
     ok = bool(blocks) and rep["clingo_failed"] == 0
+    if not ok and rep["quality"].get("ran") and qacc is not None and min_acc > 0 and qacc >= min_acc:
+        ok = True
     if ok and rep["test"].get("ran") and acc is not None and acc < min_acc:
         ok = False
     rep["status"] = "ok" if ok else "needs_work"
@@ -258,31 +298,37 @@ def score_prompt(path: str) -> dict:
 
 def to_markdown(reports):
     lines = ["## Prompt evaluation", "",
-             "| Prompt | ISO | LP blocks | Clingo ok/fail | Rubric | Tests pass/total | Accuracy | lingua-rules | Score | Status |",
-             "|---|---|---|---|---|---|---|---|---|---|"]
+             "| Prompt | ISO | LP blocks | Clingo ok/fail | Rubric | Tests pass/total | Accuracy | Lemma acc | lingua-rules | Score | Status |",
+             "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in reports:
         sig = sum(r.get("signals", {}).values()) if "signals" in r else 0
         t = r.get("test", {}) or {}
         tcell = f"{t.get('passed','-')}/{t.get('total','-')}" if t.get("ran") else "—"
         acc = t.get("accuracy")
         acell = f"{int(acc*100)}%" if acc is not None else "—"
+        q = r.get("quality", {}) or {}
+        qcell = f"{int(q['accuracy']*100)}%" if q.get("accuracy") is not None else "—"
         lr = r.get("lingua_rules", {}) or {}
         lrcell = ("pass" if lr.get("passed") else "fail") if lr.get("ran") else ("n/a" if not lr.get("available") else "—")
         lines.append(f"| {r['prompt']} | {r.get('iso') or '?'} | {r.get('lp_blocks','-')} | "
                      f"{r.get('clingo_parsed','-')}/{r.get('clingo_failed','-')} | {sig}/4 | "
-                     f"{tcell} | {acell} | {lrcell} | {r.get('score','-')} | **{r.get('status','?')}** |")
+                     f"{tcell} | {acell} | {qcell} | {lrcell} | {r.get('score','-')} | **{r.get('status','?')}** |")
     # per-prompt detail: LLM-test misses and lingua-rules outcomes
     detail = []
     for r in reports:
         if (r.get("test") or {}).get("detail"):
             detail.append(f"- **{r['prompt']}** (LLM test): {r['test']['detail']}")
+        q = r.get("quality") or {}
+        if q.get("detail"):
+            detail.append(f"- **{r['prompt']}** (lemmatization quality): {q['detail']}")
         lr = r.get("lingua_rules") or {}
         if lr.get("ran"):
             detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
-    lines += ["", "_Lemmatizer extracted via the local LLM, Clingo-validated, then **tested**: the "
-              "LLM generates `form→lemma` cases and a Clingo driver per case, which are executed and "
-              "scored (accuracy). The **lingua-rules** column runs that project's golden paradigm tests "
-              "for the language when it is already covered (grounding; not a gate on the prompt)._"]
+    lines += ["", "_**Lemma acc** EXECUTES the produced Python lemmatizer against gold `form→lemma` cases "
+              "(built by inverting the lingua-rules golden paradigms for the language) and reports exact-match "
+              "accuracy — a direct measure of lemmatization quality, independent of output format. **Accuracy** "
+              "is the older Clingo-only path (LLM writes cases + a Clingo driver per case). The **lingua-rules** "
+              "column runs that project's own golden tests for the language when covered (grounding, not a gate)._"]
     if detail:
         lines += ["", "### Details", *detail]
     return "\n".join(lines)
