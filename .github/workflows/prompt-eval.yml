@@ -58,10 +58,12 @@ jobs:
           PR="${{ steps.pr.outputs.num }}"
           SCOPE="${{ inputs.scope }}"; [ -z "$SCOPE" ] && SCOPE=changed
           if [ -n "$PR" ] && [ "$SCOPE" != "all" ]; then
-            FILES=$(git diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE 'prompt' || true)
+            FILES=$(git diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE 'prompt' | grep -ivE '\.(ya?ml|json|tsv|csv)$' || true)
           else
-            FILES=$( { find Prompts -type f 2>/dev/null; find languages -type f -iname '*prompt*' 2>/dev/null; } | sort -u )
+            FILES=$( { find Prompts -type f 2>/dev/null; find languages -type f -iname '*prompt*' 2>/dev/null; } | sort -u | grep -ivE '\.(ya?ml|json|tsv|csv)$' )
           fi
+          # Note: a prompt file must be text asking the model to BUILD a lemmatizer; gold
+          # datasets (development/holdout YAML, TSV/CSV/JSON) are inputs, not prompts.
           echo "count=$(printf '%s\n' "$FILES" | grep -c . || true)" >> "$GITHUB_OUTPUT"
           { echo 'files<<__EOF__'; printf '%s\n' "$FILES"; echo '__EOF__'; } >> "$GITHUB_OUTPUT"
 

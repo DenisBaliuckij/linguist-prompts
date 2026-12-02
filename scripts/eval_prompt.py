@@ -21,7 +21,10 @@ Writes a Markdown report to --out and exits non-zero if any prompt fails a hard 
 
 Env: LLM_URL (default http://127.0.0.1:11434/v1/chat/completions), LLM_MODEL
 (default qwen3.8:27b-mtp-128k), LINGUA_RULES (path to a lingua-rules checkout),
-PROMPT_EVAL_MIN_ACCURACY (0..1, default 0 = report only, do not gate on accuracy).
+PROMPT_EVAL_MIN_ACCURACY (0..1, default 0 = report only, do not gate on accuracy),
+LLM_MAX_TOKENS (default 8000, the answer budget), LLM_REASONING_EFFORT (default "low";
+set empty to omit -- reasoning models otherwise spend the whole budget thinking and
+return empty content).
 """
 from __future__ import annotations
 import argparse, json, os, re, subprocess, sys, urllib.request
@@ -29,6 +32,16 @@ import argparse, json, os, re, subprocess, sys, urllib.request
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:11434/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3.8:27b-mtp-128k")
 LINGUA_RULES = os.environ.get("LINGUA_RULES", "/lingua-rules")
+# A reasoning model (e.g. Inkling 2 Mini) spends its whole token budget "thinking" and
+# returns EMPTY content if the budget is small and reasoning is not bounded. So give the
+# answer room (LLM_MAX_TOKENS) and cap reasoning (LLM_REASONING_EFFORT). Set
+# LLM_REASONING_EFFORT="" to omit the field for a non-reasoning model.
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "8000"))
+LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "low")
+
+
+def _reasoning_opts():
+    return {"reasoning_effort": LLM_REASONING_EFFORT} if LLM_REASONING_EFFORT else {}
 
 CODE_BLOCK = re.compile(r"```(?:clingo|prolog|lp|asp|lparse)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 ISO_HINT = re.compile(r"ISO\s*639-3[:\s]*([a-z]{3})", re.IGNORECASE)
@@ -43,7 +56,7 @@ def call_llm(prompt_text: str, timeout: int = 600) -> str:
              "Clingo rule files (.lp) and any TSV datasets, each in its own fenced code block."},
             {"role": "user", "content": prompt_text},
         ],
-        "max_tokens": 4096, "temperature": 0.2, "stream": False,
+        "max_tokens": LLM_MAX_TOKENS, "temperature": 0.2, "stream": False, **_reasoning_opts(),
     }).encode()
     req = urllib.request.Request(LLM_URL, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -79,7 +92,7 @@ TEST_SYS = ("You are a computational-linguistics test engineer. You are given a 
 def _llm_json(system: str, user: str, timeout: int = 600) -> dict:
     body = json.dumps({"model": LLM_MODEL, "messages": [
         {"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": 4096, "temperature": 0.1, "stream": False}).encode()
+        "max_tokens": LLM_MAX_TOKENS, "temperature": 0.1, "stream": False, **_reasoning_opts()}).encode()
     req = urllib.request.Request(LLM_URL, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
