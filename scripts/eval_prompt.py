@@ -275,23 +275,27 @@ def score_prompt(path: str) -> dict:
     # NEW: lemmatization-QUALITY test -- execute the produced Python lemmatizer on gold.
     rep["quality"] = run_quality(out, iso)
     qacc = rep["quality"].get("accuracy")
-    # score: produced (30) + all blocks valid (25) + rubric signals (20) + accuracy (25).
-    # Accuracy is the Clingo test's when it ran, else the executed-Python quality test's.
-    s = 0
-    if blocks: s += 30
-    if blocks and rep["clingo_failed"] == 0: s += 25
-    s += 20 * sum(rep["signals"].values()) // 4
-    if acc is not None: s += int(25 * acc)
-    elif qacc is not None: s += int(25 * qacc)
+    # PRIMARY criterion = the generated lemmatizer and its quality: the lemmatization
+    # accuracy of the produced lemmatizer, measured by EXECUTING it (qacc), or, if only a
+    # Clingo lemmatizer was produced, by the Clingo driver test (acc). Clingo validity and
+    # rubric signals are secondary signals, not the metric.
+    quality_acc = qacc if qacc is not None else acc
+    rep["quality_acc"] = quality_acc
+    # score out of 100: dominated by lemmatization accuracy (80); produced (10) + rubric (10).
+    s = (10 if blocks else 0) + 10 * sum(rep["signals"].values()) // 4
+    if quality_acc is not None:
+        s += int(80 * quality_acc)
+    elif blocks and rep["clingo_failed"] == 0:
+        s += 40  # a valid lemmatizer we could not execute-test (no gold for this language)
     rep["score"] = s
-    # gate: a valid Clingo lemmatizer, OR an executed Python lemmatizer whose accuracy
-    # clears the (configurable) floor. When tests ran, accuracy must clear the floor.
+    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail
+    # (>= PROMPT_EVAL_MIN_ACCURACY; or simply "lemmatizes something" when no floor is set);
+    # otherwise fall back to "produced a valid Clingo lemmatizer".
     min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
-    ok = bool(blocks) and rep["clingo_failed"] == 0
-    if not ok and rep["quality"].get("ran") and qacc is not None and min_acc > 0 and qacc >= min_acc:
-        ok = True
-    if ok and rep["test"].get("ran") and acc is not None and acc < min_acc:
-        ok = False
+    if quality_acc is not None:
+        ok = quality_acc >= min_acc if min_acc > 0 else quality_acc > 0
+    else:
+        ok = bool(blocks) and rep["clingo_failed"] == 0
     rep["status"] = "ok" if ok else "needs_work"
     return rep
 
@@ -324,11 +328,13 @@ def to_markdown(reports):
         lr = r.get("lingua_rules") or {}
         if lr.get("ran"):
             detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
-    lines += ["", "_**Lemma acc** EXECUTES the produced Python lemmatizer against gold `form→lemma` cases "
-              "(built by inverting the lingua-rules golden paradigms for the language) and reports exact-match "
-              "accuracy — a direct measure of lemmatization quality, independent of output format. **Accuracy** "
-              "is the older Clingo-only path (LLM writes cases + a Clingo driver per case). The **lingua-rules** "
-              "column runs that project's own golden tests for the language when covered (grounding, not a gate)._"]
+    lines += ["", "_The primary criterion is the **generated lemmatizer and its quality**: **Lemma acc** "
+              "EXECUTES the produced lemmatizer against gold `form→lemma` cases (built by inverting the "
+              "lingua-rules golden paradigms for the language) and reports exact-match accuracy. It drives "
+              "the score and the pass/fail gate. **Accuracy** is the older Clingo-only driver test (fallback "
+              "when only a Clingo lemmatizer is produced); Clingo validity and rubric are secondary signals. "
+              "The **lingua-rules** column runs that project's own golden tests for the language when covered "
+              "(grounding, not a gate)._"]
     if detail:
         lines += ["", "### Details", *detail]
     return "\n".join(lines)
