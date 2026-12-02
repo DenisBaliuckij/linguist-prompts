@@ -43,7 +43,12 @@ LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "low")
 def _reasoning_opts():
     return {"reasoning_effort": LLM_REASONING_EFFORT} if LLM_REASONING_EFFORT else {}
 
-CODE_BLOCK = re.compile(r"```(?:clingo|prolog|lp|asp|lparse)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+# Capture fenced code blocks in ANY language, not only Clingo-family tags. The old
+# pattern `(?:clingo|prolog|lp|asp|lparse)?` matched only an untagged or Clingo-tagged
+# fence, so a model that correctly labelled its output ```python / ```json / ```yaml had
+# every block skipped -> the harness reported 0 blocks / "no lemmatizer". Any tag now
+# matches; non-Clingo blocks are still caught by the Clingo check downstream.
+CODE_BLOCK = re.compile(r"```[A-Za-z0-9_+.-]*[ \t]*\n(.*?)```", re.DOTALL)
 ISO_HINT = re.compile(r"ISO\s*639-3[:\s]*([a-z]{3})", re.IGNORECASE)
 
 
