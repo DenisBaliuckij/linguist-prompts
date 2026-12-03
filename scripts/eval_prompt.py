@@ -221,6 +221,25 @@ def rubric_signals(prompt_text: str) -> dict:
     }
 
 
+def _needs_attachments(code: str):
+    """Data files the produced lemmatizer loads but the harness did not supply.
+    A stage-3 prompt builds its lemmatizer FROM an ontology + development set
+    (produced in earlier stages); fed the raw prompt alone, the lemmatizer has no
+    lexicon and returns forms unchanged -> a ~0% that means 'no data', not 'bad
+    prompt'. development.tsv IS provided by the scorer, so it is excluded."""
+    refs = sorted(set(re.findall(r'["\']([\w./-]+\.(?:json|ya?ml|tsv|csv))["\']', code or "")))
+    return [f for f in refs if os.path.basename(f) != "development.tsv"]
+
+
+def _attach_note(res: dict, needs) -> None:
+    if needs and (res.get("accuracy") or 0) < 0.1:
+        res["requires_attachments"] = needs
+        res["detail"] = (res.get("detail", "") +
+                         f" — NOTE: this lemmatizer expects attached data ({', '.join(needs[:3])}) "
+                         "the harness did not provide (stage-3 prompt run standalone); supply the "
+                         "earlier stages' ontology/development files to score the prompt fairly")
+
+
 def run_quality(model_output: str, iso) -> dict:
     """Execute the produced Python lemmatizer and measure lemmatization QUALITY:
     extract its ```python block, build gold `form -> lemma` cases by inverting the
@@ -234,6 +253,7 @@ def run_quality(model_output: str, iso) -> dict:
     code = eval_quality.extract_python(model_output)
     if not code:
         res["detail"] = "no Python lemmatizer produced"; return res
+    needs = _needs_attachments(code)
     # Prefer real UD gold (natural surface forms) when a treebank is staged for this
     # language at LP_UD_GOLD/<iso>.conllu; fall back to lingua-rules paradigms otherwise.
     ud_dir = os.environ.get("LP_UD_GOLD", "")
@@ -247,6 +267,7 @@ def run_quality(model_output: str, iso) -> dict:
             q = eval_quality.score_quality(code, gold)
             res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
                        detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases")
+            _attach_note(res, needs)
             return res
     if not os.path.isdir(os.path.join(LINGUA_RULES, "tests", iso)):
         res["detail"] = f"no lingua-rules gold for {iso}"; return res
@@ -267,6 +288,7 @@ def run_quality(model_output: str, iso) -> dict:
     q = eval_quality.score_quality(code, gold)
     res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
                detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} surface gold cases")
+    _attach_note(res, needs)
     return res
 
 
