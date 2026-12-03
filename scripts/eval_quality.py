@@ -111,7 +111,21 @@ def _parse_paradigm_yaml(text: str):
     return out
 
 
-def build_gold_from_lingua_rules(root: str, iso: str, cap: int = 400):
+# lingua-rules paradigm "forms" are, for some languages, a romanized and/or
+# morpheme-SEGMENTED teaching representation (e.g. Armenian `ankyun-ner-ic`, Tajik
+# `bas-ad`, `bas!`), NOT a natural surface form. A real lemmatizer outputs real
+# orthography, so it can never match those -> ~0% accuracy that means nothing. Treat a
+# form as a usable surface token only if it has no whitespace, segmentation hyphen,
+# `!`/`?`, or digit. If most of a language's gold is non-surface, it is unusable as a
+# lemmatizer oracle and we say so instead of reporting a misleading 0%.
+_NONSURFACE = re.compile(r"[\s!?0-9]|-")
+
+
+def _surface_like(s: str) -> bool:
+    return bool(s) and not _NONSURFACE.search(s)
+
+
+def _raw_lingua_rules_cases(root: str, iso: str):
     tdir = os.path.join(root, "tests", iso)
     cases = []
     for f in sorted(glob.glob(os.path.join(tdir, "*.paradigm.yaml"))):
@@ -122,7 +136,23 @@ def build_gold_from_lingua_rules(root: str, iso: str, cap: int = 400):
                     continue
                 featstr = "|".join(f"{k}={v}" for k, v in feats.items()) or "_"
                 cases.append({"form": form, "lemma": lemma, "upos": upos, "features": featstr})
-    # de-dup identical (form,upos,lemma)
+    return cases
+
+
+def lingua_rules_gold_quality(root: str, iso: str) -> dict:
+    """Is this language's lingua-rules gold usable as a lemmatizer oracle?"""
+    raw = _raw_lingua_rules_cases(root, iso)
+    surf = [c for c in raw if _surface_like(c["form"]) and _surface_like(c["lemma"])]
+    return {"total": len(raw), "surface_like": len(surf),
+            "fraction": round(len(surf) / len(raw), 3) if raw else 0.0}
+
+
+def build_gold_from_lingua_rules(root: str, iso: str, cap: int = 400, strict: bool = True):
+    """Gold form->lemma cases from lingua-rules. strict=True keeps only natural surface
+    forms (drops romanized/segmented teaching forms), so accuracy reflects real quality."""
+    cases = _raw_lingua_rules_cases(root, iso)
+    if strict:
+        cases = [c for c in cases if _surface_like(c["form"]) and _surface_like(c["lemma"])]
     seen = set(); uniq = []
     for c in cases:
         k = (c["form"], c["upos"], c["lemma"])
@@ -130,6 +160,31 @@ def build_gold_from_lingua_rules(root: str, iso: str, cap: int = 400):
             continue
         seen.add(k); uniq.append(c)
     return uniq[:cap]
+
+
+def build_gold_from_ud(conllu_path: str, cap: int = 400):
+    """Preferred, reliable gold: real surface form->lemma pairs from a UD .conllu file
+    (integer-id syntactic words, skip PUNCT/SYM/NUM/X, non-trivial where form != lemma)."""
+    skip = {"PUNCT", "SYM", "NUM", "X"}
+    cases, seen = [], set()
+    for line in open(conllu_path, encoding="utf-8", errors="replace"):
+        line = line.rstrip("\n")
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) != 10 or "-" in cols[0] or "." in cols[0]:
+            continue
+        form, lemma, upos, feats = cols[1], cols[2], cols[3], cols[5]
+        if upos in skip or not form or not lemma or lemma == "_":
+            continue
+        if form.lower() == lemma.lower():
+            continue
+        k = (form, upos, lemma)
+        if k in seen:
+            continue
+        seen.add(k)
+        cases.append({"form": form, "lemma": lemma, "upos": upos, "features": feats or "_"})
+    return cases[:cap]
 
 
 # ---- score ----------------------------------------------------------------------

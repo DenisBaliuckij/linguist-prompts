@@ -237,14 +237,22 @@ def run_quality(model_output: str, iso) -> dict:
     if not os.path.isdir(os.path.join(LINGUA_RULES, "tests", iso)):
         res["detail"] = f"no lingua-rules gold for {iso}"; return res
     try:
-        gold = eval_quality.build_gold_from_lingua_rules(LINGUA_RULES, iso)
+        gq = eval_quality.lingua_rules_gold_quality(LINGUA_RULES, iso)
+        gold = eval_quality.build_gold_from_lingua_rules(LINGUA_RULES, iso, strict=True)
     except Exception as e:  # noqa: BLE001
         res["detail"] = f"gold build error: {str(e)[:80]}"; return res
-    if not gold:
-        res["detail"] = f"no gold cases for {iso}"; return res
+    # Guard: lingua-rules "forms" are, for some languages, a romanized/segmented teaching
+    # representation, not natural surface forms. If too few usable surface forms remain,
+    # scoring against them is meaningless -- report that, not a misleading 0%.
+    if gq.get("fraction", 0) < 0.4 or len(gold) < 20:
+        res["detail"] = (f"lingua-rules gold for {iso} is not natural surface forms "
+                         f"({gq.get('surface_like', 0)}/{gq.get('total', 0)} usable) "
+                         f"— unreliable oracle; use a UD treebank")
+        res["gold_unreliable"] = True
+        return res
     q = eval_quality.score_quality(code, gold)
     res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
-               detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} lingua-rules gold cases")
+               detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} surface gold cases")
     return res
 
 
