@@ -63,7 +63,12 @@ def call_llm(prompt_text: str, timeout: int = 600) -> str:
         "messages": [
             {"role": "system", "content": "You are a computational-linguistics engineer. "
              "Follow the user's prompt exactly and output the lemmatizer it asks for, including the "
-             "Clingo rule files (.lp) and any TSV datasets, each in its own fenced code block."},
+             "Clingo rule files (.lp) and any TSV datasets, each in its own fenced code block. "
+             "If the lemmatizer needs data that is NOT attached -- a dictionary, paradigm tables, a "
+             "development set, or an ontology -- do not stop and do not return an empty stub that "
+             "leaves words unchanged. Obtain the data from publicly available resources for the target "
+             "language (the Universal Dependencies treebank, UniMorph, Wiktionary, a reference grammar), "
+             "bundle the needed lexicon/paradigms into the code, and name the sources you used."},
             {"role": "user", "content": prompt_text},
         ],
         "max_tokens": LLM_MAX_TOKENS, "temperature": 0.2, "stream": False, **_reasoning_opts(),
