@@ -234,6 +234,20 @@ def run_quality(model_output: str, iso) -> dict:
     code = eval_quality.extract_python(model_output)
     if not code:
         res["detail"] = "no Python lemmatizer produced"; return res
+    # Prefer real UD gold (natural surface forms) when a treebank is staged for this
+    # language at LP_UD_GOLD/<iso>.conllu; fall back to lingua-rules paradigms otherwise.
+    ud_dir = os.environ.get("LP_UD_GOLD", "")
+    ud_file = os.path.join(ud_dir, iso + ".conllu") if ud_dir else ""
+    if ud_file and os.path.exists(ud_file):
+        try:
+            gold = eval_quality.build_gold_from_ud(ud_file)
+        except Exception:  # noqa: BLE001
+            gold = []
+        if gold:
+            q = eval_quality.score_quality(code, gold)
+            res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
+                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases")
+            return res
     if not os.path.isdir(os.path.join(LINGUA_RULES, "tests", iso)):
         res["detail"] = f"no lingua-rules gold for {iso}"; return res
     try:
