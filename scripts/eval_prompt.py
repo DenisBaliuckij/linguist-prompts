@@ -341,7 +341,47 @@ def score_prompt(path: str) -> dict:
     else:
         ok = bool(blocks) and rep["clingo_failed"] == 0
     rep["status"] = "ok" if ok else "needs_work"
+    rep["diagnosis"], rep["what_wrong"], rep["what_change"] = diagnose(rep)
     return rep
+
+
+def diagnose(rep: dict):
+    """Expand a needs_work verdict into explicit, gated criteria. The FIRST failing
+    gate is the blocker; each gate carries what is wrong and what to change.
+    Returns (criteria, what_wrong, what_to_change)."""
+    iso = rep.get("iso")
+    q = rep.get("quality") or {}
+    blocks = rep.get("lp_blocks", 0) or 0
+    produced = blocks > 0 and "no Python lemmatizer" not in (q.get("detail") or "")
+    needs = q.get("requires_attachments")
+    ran = bool(q.get("ran"))
+    acc = q.get("accuracy")
+    clingo_ok = (rep.get("clingo_parsed", 0) or 0) > 0 and (rep.get("clingo_failed", 0) or 0) == 0
+    min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0) or 0.5
+    gates = [
+        ("model responded", rep.get("status") != "llm_error",
+         "the LLM call errored or timed out",
+         "re-run on an idle endpoint (no catalog contention) or raise the timeout"),
+        ("produced a lemmatizer", produced,
+         "the output is an ontology / use-case set / prose, not a runnable lemmatizer",
+         "not a lemmatizer-generation prompt — score it against its own deliverable (ontology / use-case quality), "
+         "or use a prompt that actually asks for a lemmatizer"),
+        ("declared a target language", bool(iso),
+         "the prompt names no language (it is a reusable template)",
+         "fill in the language, or infer the ISO from the MR's languages/<lang>/ folder"),
+        ("self-contained (no missing data)", not needs,
+         (f"the lemmatizer needs attached data it was not given: {', '.join(needs[:3])}" if needs else ""),
+         "run the full multi-stage pipeline: supply the stage-1/2 ontology + development set as inputs"),
+        ("executed against gold", ran or clingo_ok,
+         "could not be run against gold (no gold for the language, or a runtime/API error)",
+         "stage a UD treebank (LP_UD_GOLD/<iso>.conllu) and fix any runtime/API mismatch"),
+        (f"lemmatizes correctly (>={int(min_acc*100)}%)", (acc is not None and acc >= min_acc),
+         (f"accuracy {int((acc or 0)*100)}% is below the {int(min_acc*100)}% bar" if acc is not None else "accuracy not measurable"),
+         "improve rule coverage and the lexicon, or supply the development lexicon the prompt expects"),
+    ]
+    crit = [{"name": n, "ok": bool(okx), "issue": iss, "fix": fx} for (n, okx, iss, fx) in gates]
+    fail = next((c for c in crit if not c["ok"]), None)
+    return crit, (fail["issue"] if fail else ""), (fail["fix"] if fail else "")
 
 
 def to_markdown(reports):
@@ -369,6 +409,9 @@ def to_markdown(reports):
         q = r.get("quality") or {}
         if q.get("detail"):
             detail.append(f"- **{r['prompt']}** (lemmatization quality): {q['detail']}")
+        if r.get("status") != "ok" and r.get("what_wrong"):
+            failed = next((c["name"] for c in (r.get("diagnosis") or []) if not c["ok"]), "?")
+            detail.append(f"- **{r['prompt']}** — fails **{failed}**: {r['what_wrong']} → **fix:** {r['what_change']}")
         lr = r.get("lingua_rules") or {}
         if lr.get("ran"):
             detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
