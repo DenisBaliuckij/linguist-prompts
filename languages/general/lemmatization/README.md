@@ -1,4 +1,15 @@
-# General · lemmatization (stage 3, any language)
+# General · lemmatization (stages 3–5, any language)
+
+## Iterative workflow
+
+1. Build the lemmatizer with [Prompt 3](prompts.md).
+2. Run [Prompt 4](prompt-4.md) on a diagnostic split and retain predictions for every token.
+3. Use [Prompt 5](prompt-5.md) to identify a generalizable change and write the handoff for Prompt 3.
+4. Rebuild with Prompt 3 and evaluate both frozen versions with Prompt 4. Reserve fresh sentences for the paired comparison.
+
+The [Breton and K’iche’ pilot](pilot/README.md) includes the stage-5 handoff, reproducible builds, token-level predictions and a paired evaluation.
+
+## Stage 3
 
 One language-independent prompt for stage 3 of the lemmatization pipeline: it builds a Python lemmatizer and `lingua-rules` generation rules (Clingo/ASP) for any language from three inputs: an ontology from stage 1 (for example the UOG prompt), a development set of gold use-cases from stage 2 (UD treebank, FORM ≠ LEMMA), and optional lexicon files (for example UniMorph). Fill in the placeholders (`{{LANGUAGE}}`, `{{LANGUAGE_NATIVE}}`, `{{ISO3}}`, `{{ISO1}}`, `{{language}}`, `{{Language}}`, `{{lang}}`) and give the prompt to an agent that can run code; the holdout set stays hidden until evaluation.
 
