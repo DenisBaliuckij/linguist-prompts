@@ -27,7 +27,7 @@ set empty to omit -- reasoning models otherwise spend the whole budget thinking 
 return empty content).
 """
 from __future__ import annotations
-import argparse, json, os, re, subprocess, sys, urllib.request
+import argparse, ast, json, os, re, subprocess, sys, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import eval_quality  # lemmatization-quality test: execute the produced lemmatizer
@@ -41,12 +41,29 @@ LINGUA_RULES = os.environ.get("LINGUA_RULES", "/lingua-rules")
 # returns EMPTY content if the budget is small and reasoning is not bounded. So give the
 # answer room (LLM_MAX_TOKENS) and cap reasoning (LLM_REASONING_EFFORT). Set
 # LLM_REASONING_EFFORT="" to omit the field for a non-reasoning model.
-LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "8000"))
+LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "16000"))
 LLM_REASONING_EFFORT = os.environ.get("LLM_REASONING_EFFORT", "low")
 
 
 def _reasoning_opts():
     return {"reasoning_effort": LLM_REASONING_EFFORT} if LLM_REASONING_EFFORT else {}
+
+
+def _salvage_python(content: str) -> str:
+    """Turn a prefill-mode reply into a runnable Python file: drop an echoed opening
+    fence, cut at the closing fence, then trim any trailing truncated line until the
+    remainder parses. Returns '' if nothing parseable is left."""
+    c = content or ""
+    if c.lstrip().startswith("```"):          # strip an echoed ```python opening line
+        nl = c.find("\n"); c = c[nl + 1:] if nl >= 0 else ""
+    c = c.split("\n```")[0]                    # cut at any closing fence
+    lines = c.split("\n")
+    while lines:
+        try:
+            ast.parse("\n".join(lines)); break
+        except SyntaxError:
+            lines.pop()
+    return "\n".join(lines).strip()
 
 # Capture fenced code blocks in ANY language, not only Clingo-family tags. The old
 # pattern `(?:clingo|prolog|lp|asp|lparse)?` matched only an untagged or Clingo-tagged
@@ -57,26 +74,41 @@ CODE_BLOCK = re.compile(r"```[A-Za-z0-9_+.-]*[ \t]*\n(.*?)```", re.DOTALL)
 ISO_HINT = re.compile(r"ISO\s*639-3[:\s]*([a-z]{3})", re.IGNORECASE)
 
 
-def call_llm(prompt_text: str, timeout: int = 600) -> str:
-    body = json.dumps({
-        "model": LLM_MODEL,
-        "messages": [
-            {"role": "system", "content": "You are a computational-linguistics engineer. "
-             "Follow the user's prompt exactly and output the lemmatizer it asks for, including the "
-             "Clingo rule files (.lp) and any TSV datasets, each in its own fenced code block. "
-             "If the lemmatizer needs data that is NOT attached -- a dictionary, paradigm tables, a "
-             "development set, or an ontology -- do not stop and do not return an empty stub that "
-             "leaves words unchanged. Obtain the data from publicly available resources for the target "
-             "language (the Universal Dependencies treebank, UniMorph, Wiktionary, a reference grammar), "
-             "bundle the needed lexicon/paradigms into the code, and name the sources you used."},
-            {"role": "user", "content": prompt_text},
-        ],
-        "max_tokens": LLM_MAX_TOKENS, "temperature": 0.2, "stream": False, **_reasoning_opts(),
-    }).encode()
+def call_llm(prompt_text: str, timeout: int = 600, code_prefill: bool = False) -> str:
+    messages = [
+        {"role": "system", "content": "You are a computational-linguistics engineer. "
+         "Follow the user's prompt exactly and output the lemmatizer it asks for, including the "
+         "Clingo rule files (.lp) and any TSV datasets, each in its own fenced code block. "
+         "If the lemmatizer needs data that is NOT attached -- a dictionary, paradigm tables, a "
+         "development set, or an ontology -- do not stop and do not return an empty stub that "
+         "leaves words unchanged. Obtain the data from publicly available resources for the target "
+         "language (the Universal Dependencies treebank, UniMorph, Wiktionary, a reference grammar), "
+         "bundle the needed lexicon/paradigms into the code, and name the sources you used."},
+        {"role": "user", "content": prompt_text},
+    ]
+    body_obj = {"model": LLM_MODEL, "messages": messages, "max_tokens": LLM_MAX_TOKENS,
+                "temperature": 0.2, "stream": False, **_reasoning_opts()}
+    if code_prefill:
+        # A reasoning model (Inkling 2 Mini) otherwise spends the ENTIRE token budget
+        # "thinking" about how to write a whole lemmatizer and returns empty content.
+        # Prefill the answer with an open ```python fence so it starts writing code with
+        # no reasoning; a repetition penalty stops it looping on huge hard-coded tables;
+        # stop at the closing fence; then salvage-trim to a parseable file. Returns the
+        # code wrapped back in a normal ```python block so the rest of the pipeline is
+        # unchanged. (See README "Автоматическая проверка промптов".)
+        messages.append({"role": "assistant", "content": "```python\n"})
+        body_obj.pop("reasoning_effort", None)
+        body_obj.update(temperature=0, frequency_penalty=0.4, presence_penalty=0.2, stop=["\n```"])
+    body = json.dumps(body_obj).encode()
     req = urllib.request.Request(LLM_URL, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
     msg = d["choices"][0]["message"]
+    if code_prefill:
+        code = _salvage_python(msg.get("content") or "")
+        if code:
+            return f"```python\n{code}\n```"
+        return call_llm(prompt_text, timeout=timeout, code_prefill=False)  # fallback: plain call
     return msg.get("content") or msg.get("reasoning_content") or ""
 
 
@@ -301,8 +333,13 @@ def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
     rep = {"prompt": os.path.basename(path), "iso": iso}
+    # A lemmatizer-generation prompt gets the reasoning-model code-prefill recipe so the
+    # model emits a runnable lemmatizer instead of burning the budget on reasoning; other
+    # prompts (ontology / use-case templates) take the plain call.
+    is_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
+    rep["prompt_kind"] = "lemmatizer" if is_lemma else "other"
     try:
-        out = call_llm(prompt_text)
+        out = call_llm(prompt_text, code_prefill=is_lemma)
     except Exception as e:  # noqa: BLE001
         rep.update(status="llm_error", error=str(e)[:200]); return rep
     blocks = [b.strip() for b in CODE_BLOCK.findall(out) if b.strip()]
