@@ -496,15 +496,18 @@ def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
     iso_src = "prompt" if iso else ""
-    if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
-        iso = _iso_from_path(path)
-        iso_src = "path" if iso else ""
-    rep = {"prompt": os.path.basename(path), "iso": iso, "iso_src": iso_src}
     # A lemmatizer-generation prompt gets the reasoning-model code-prefill recipe so the
     # model emits a runnable lemmatizer instead of burning the budget on reasoning; other
     # prompts (ontology / use-case templates) take the plain call.
     is_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
-    rep["prompt_kind"] = "lemmatizer" if is_lemma else "other"
+    if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
+        iso = _iso_from_path(path)
+        iso_src = "path" if iso else ""
+    if not iso and LP_AUTO and is_lemma:  # language-less lemmatizer template -> demo language
+        iso = GENERAL_DEMO_ISO
+        iso_src = "demo"
+    rep = {"prompt": os.path.basename(path), "iso": iso, "iso_src": iso_src,
+           "prompt_kind": "lemmatizer" if is_lemma else "other"}
     # Autonomous blocker-solving: wrap a lemmatizer prompt so the model declares the
     # language, performs every stage itself, inlines the data it needs, and emits the
     # standard Lemmatizer API (resolves the no-language / multi-stage / wrong-API blockers).
@@ -627,6 +630,9 @@ def to_markdown(reports):
         if r.get("iso_src") == "path":
             detail.append(f"- **{r['prompt']}**: language inferred from the MR folder as `{r.get('iso')}` "
                           "(the prompt declared none)")
+        if r.get("iso_src") == "demo":
+            detail.append(f"- **{r['prompt']}**: language-less template — evaluated on demo language "
+                          f"`{r.get('iso')}` (fill in a concrete language to be scored on it)")
         if q.get("unilemma"):
             u = q["unilemma"]
             detail.append(f"- **{r['prompt']}** (universal lemmatizer baseline, unilemma): "
