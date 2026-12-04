@@ -130,7 +130,11 @@ def _ensure_ud(iso: str):
             shutil.copy(test, gold)
         if train and eval_quality is not None and not os.path.exists(dev_tsv):
             try:
-                pairs = eval_quality.build_gold_from_ud(train, cap=3000)
+                # Full training lexicon: keep uninflected forms too and cover all distinct
+                # types (dedup), so lexicon lookup reflects a realistic resource, not a
+                # 3k inflected-only slice that misses most vocabulary.
+                pairs = eval_quality.build_gold_from_ud(
+                    train, cap=200000, keep_identity=True, dedup=True)
                 if pairs:
                     os.makedirs(dev_dir, exist_ok=True)
                     with open(dev_tsv, "w", encoding="utf-8") as f:
@@ -463,8 +467,15 @@ def run_quality(model_output: str, iso) -> dict:
         if gold:
             q = eval_quality.score_quality(code, gold, cwd=(dev_dir or None))
             lexnote = " (dev lexicon: UD train split)" if dev_dir else " (no dev lexicon; rules only)"
+            infl = q.get("inflected_accuracy"); base = q.get("identity_baseline")
+            extra = ""
+            if infl is not None:
+                extra += f"; inflected-only {int(100*infl)}% ({q.get('exact_inflected',0)}/{q.get('n_inflected',0)})"
+            if base is not None:
+                extra += f"; identity baseline {int(100*base)}%"
             res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
-                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases{lexnote}")
+                       inflected_accuracy=infl, identity_baseline=base,
+                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact (token-level lemma accuracy) on {len(gold)} UD gold cases{lexnote}{extra}")
             res["unilemma"] = unilemma_baseline(iso, gold)
             _attach_note(res, needs)
             return res
@@ -644,12 +655,15 @@ def to_markdown(reports):
         if lr.get("ran"):
             detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
     lines += ["", "_The primary criterion is the **generated lemmatizer and its quality**: **Lemma acc** "
-              "EXECUTES the produced lemmatizer against gold `form→lemma` cases (built by inverting the "
-              "lingua-rules golden paradigms for the language) and reports exact-match accuracy. It drives "
-              "the score and the pass/fail gate. **Accuracy** is the older Clingo-only driver test (fallback "
-              "when only a Clingo lemmatizer is produced); Clingo validity and rubric are secondary signals. "
-              "The **lingua-rules** column runs that project's own golden tests for the language when covered "
-              "(grounding, not a gate)._"]
+              "EXECUTES the produced lemmatizer against held-out gold `form→lemma` cases (a UD test split, "
+              "or inverted lingua-rules paradigms) and reports **standard token-level exact-match accuracy** "
+              "— every token counts, including uninflected ones a lemmatizer must return unchanged, matching "
+              "how UD lemmatization accuracy is normally reported. The detail line also gives the "
+              "**inflected-only** accuracy (hard cases where form ≠ lemma) and the **identity baseline** "
+              "(a trivial `return form`), so the lift is visible. It drives the score and the pass/fail gate. "
+              "**Accuracy** is the older Clingo-only driver test (fallback when only a Clingo lemmatizer is "
+              "produced); Clingo validity and rubric are secondary signals. The **lingua-rules** column runs "
+              "that project's own golden tests for the language when covered (grounding, not a gate)._"]
     if detail:
         lines += ["", "### Details", *detail]
     return "\n".join(lines)
