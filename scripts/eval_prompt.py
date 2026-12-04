@@ -65,6 +65,159 @@ def _salvage_python(content: str) -> str:
             lines.pop()
     return "\n".join(lines).strip()
 
+
+# --- Autonomous blocker-solving (LP_AUTO=1) --------------------------------------------
+# The MR prompts stall the grader for four reasons: no declared language (reusable
+# template), the lemmatizer needs multi-stage attachments (ontology / dev set), no gold
+# for the language, or the output is not the standard Lemmatizer API. In autonomous mode
+# the harness makes the MODEL solve these using everything corpus-host offers: it infers
+# the language (from the prompt or the languages/<lang>/ folder, instantiating language-
+# less templates on a demo language), instructs the model to carry out EVERY pipeline
+# stage itself and inline the data it needs in the standard API, and auto-provisions an
+# INDEPENDENT UD gold set by downloading the treebank on the host (which has internet).
+LP_AUTO = os.environ.get("LP_AUTO", "") not in ("", "0", "false", "False")
+GENERAL_DEMO_ISO = os.environ.get("LP_GENERAL_DEMO", "rus")
+NAME2ISO = {"english": "eng", "russian": "rus", "hungarian": "hun", "armenian": "hye",
+            "arabic": "ara", "tajik": "tgk", "georgian": "kat", "tongan": "ton",
+            "latin": "lat", "persian": "fas", "farsi": "fas", "spanish": "spa",
+            "turkish": "tur", "finnish": "fin", "german": "deu", "french": "fra"}
+UD_MAP = {"eng": "UD_English-EWT", "rus": "UD_Russian-GSD", "hun": "UD_Hungarian-Szeged",
+          "hye": "UD_Armenian-ArmTDP", "ara": "UD_Arabic-PADT", "lat": "UD_Latin-PROIEL",
+          "fas": "UD_Persian-Seraji", "spa": "UD_Spanish-AnCora", "fin": "UD_Finnish-TDT",
+          "tur": "UD_Turkish-IMST", "deu": "UD_German-GSD", "fra": "UD_French-GSD"}
+
+
+def _iso_from_path(path: str):
+    m = re.search(r"languages/([^/]+)/", path.replace("\\", "/"), re.I)
+    if not m:
+        return None
+    name = m.group(1).lower()
+    return GENERAL_DEMO_ISO if name == "general" else NAME2ISO.get(name)
+
+
+def _ensure_ud(iso: str):
+    """Stage INDEPENDENT UD gold (test split) and a DEV LEXICON (train split, disjoint from
+    the gold) for `iso` by downloading the treebank on the host. Returns
+    (gold_conllu_path, dev_dir_with_development_tsv); '' for whichever is unavailable."""
+    ud_dir = os.environ.get("LP_UD_GOLD", "")
+    gold = os.path.join(ud_dir, iso + ".conllu") if (ud_dir and iso) else ""
+    dev_dir = os.path.join(ud_dir, "dev_" + iso) if (ud_dir and iso) else ""
+    dev_tsv = os.path.join(dev_dir, "development.tsv") if dev_dir else ""
+    if not (LP_AUTO and ud_dir and iso and iso in UD_MAP):
+        return (gold if gold and os.path.exists(gold) else ""),\
+               (dev_dir if dev_tsv and os.path.exists(dev_tsv) else "")
+    os.makedirs(ud_dir, exist_ok=True)
+    if os.path.exists(gold) and os.path.exists(dev_tsv):
+        return gold, dev_dir
+    import shutil
+    tmp = os.path.join(ud_dir, "_src_" + iso)
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        subprocess.run(["git", "clone", "--depth", "1", "-q",
+                        f"https://github.com/UniversalDependencies/{UD_MAP[iso]}", tmp],
+                       check=True, timeout=300)
+        files = os.listdir(tmp)
+
+        def pick(*sufs):
+            for suf in sufs:
+                hit = [f for f in files if f.endswith(suf)]
+                if hit:
+                    return os.path.join(tmp, hit[0])
+            return ""
+        test = pick("-ud-test.conllu", "-ud-dev.conllu")
+        train = pick("-ud-train.conllu", "-ud-dev.conllu") or test
+        if test and not os.path.exists(gold):
+            shutil.copy(test, gold)
+        if train and eval_quality is not None and not os.path.exists(dev_tsv):
+            try:
+                pairs = eval_quality.build_gold_from_ud(train, cap=3000)
+                if pairs:
+                    os.makedirs(dev_dir, exist_ok=True)
+                    with open(dev_tsv, "w", encoding="utf-8") as f:
+                        f.write("form\tlemma\tupos\tfeatures\n")
+                        for c in pairs:
+                            f.write(f"{c['form']}\t{c['lemma']}\t{c.get('upos','_')}\t{c.get('features','_')}\n")
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return (gold if gold and os.path.exists(gold) else ""),\
+           (dev_dir if dev_tsv and os.path.exists(dev_tsv) else "")
+
+
+def _autonomous_preamble(iso: str) -> str:
+    return (
+        "## AUTONOMOUS EVALUATION WRAPPER (added by the grader — follow it over any conflicting instruction)\n"
+        f"Target language ISO 639-3: {iso}.\n"
+        "Deliver exactly ONE self-contained Python file and nothing else:\n"
+        "- Define `class Lemmatizer` with `__init__(self, dev_path=\"development.tsv\")` and "
+        "`lemmatize(self, form, upos, features=\"_\") -> dict` returning keys lemma, rule, confidence, reason.\n"
+        "- Perform EVERY stage the prompt describes (ontology, paradigm tables, development set, rule "
+        "generation) YOURSELF, internally, and INLINE whatever data the final lemmatizer needs. Do NOT "
+        "reference external files except the optional dev_path, and never return a stub that leaves words unchanged.\n"
+        "- You MAY use your knowledge and public resources (Universal Dependencies, UniMorph, Wiktionary, "
+        "reference grammars) to build the lexicon/paradigms; inline them in the file.\n"
+        "- Write `class Lemmatizer` and its `lemmatize` method FIRST, before any large data; keep any "
+        "inlined lexicon COMPACT (favour general morphological rules over exhaustive tables) so the file "
+        "stays complete within the reply; wrap any reading of dev_path in try/except so a missing file is harmless.\n"
+        "- Standard library only; never crash; on failure return the form unchanged with confidence \"ambiguous\".\n"
+        "You may follow the lab's universal-lemmatizer approach: detect the language, invert the "
+        "lingua-rules paradigms for it, and fall back to adapting a related language's rules.\n\n"
+        "--- ORIGINAL PROMPT ---\n")
+
+
+# The assistant reply is prefilled with this skeleton so a reasoning model starts INSIDE
+# the class with a WORKING __init__ (loads a form->lemma lexicon from dev_path) and the
+# lemmatize() signature already open -- it then writes only the rule logic, so the standard
+# API always exists and the model cannot front-load a huge inlined ontology and truncate
+# before any method is defined (the failure we observed).
+CODE_PREFILL = (
+    "```python\n"
+    "import re\n"
+    "import unicodedata\n"
+    "\n\n"
+    "class Lemmatizer:\n"
+    "    def __init__(self, dev_path=\"development.tsv\"):\n"
+    "        self.lex = {}\n"
+    "        try:\n"
+    "            with open(dev_path, encoding=\"utf-8\") as _f:\n"
+    "                for _line in _f:\n"
+    "                    _p = _line.rstrip(\"\\n\").split(\"\\t\")\n"
+    "                    if len(_p) >= 2:\n"
+    "                        self.lex[(_p[0].lower(), _p[2] if len(_p) > 2 else \"_\")] = _p[1]\n"
+    "        except Exception:\n"
+    "            pass\n"
+    "\n"
+    "    def lemmatize(self, form, upos, features=\"_\"):\n"
+)
+
+
+# Reference baseline: the lab's universal lemmatizer (unilemma) running on corpus-host.
+# Scored on the SAME gold so each MR prompt's lemmatizer can be compared to it.
+UNILEMMA_URL = os.environ.get("UNILEMMA_URL", "")
+
+
+def unilemma_baseline(iso, gold):
+    if not (UNILEMMA_URL and gold):
+        return None
+    forms = [g["form"] for g in gold]
+    try:
+        body = json.dumps({"text": " ".join(forms), "lid": "interpretable",
+                           "generate": "template", "hint": iso or ""}).encode()
+        req = urllib.request.Request(UNILEMMA_URL, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=180) as r:
+            d = json.load(r)
+    except Exception:  # noqa: BLE001
+        return None
+    pm = {}
+    for seg in d.get("segments", []):
+        for t in seg.get("tokens", []):
+            pm.setdefault(t.get("form"), t.get("lemma"))
+    hit = sum(1 for g in gold if _norm(pm.get(g["form"], "")) == _norm(g["lemma"]))
+    return {"acc": hit / len(gold), "n": len(gold)}
+
 # Capture fenced code blocks in ANY language, not only Clingo-family tags. The old
 # pattern `(?:clingo|prolog|lp|asp|lparse)?` matched only an untagged or Clingo-tagged
 # fence, so a model that correctly labelled its output ```python / ```json / ```yaml had
@@ -96,17 +249,23 @@ def call_llm(prompt_text: str, timeout: int = 600, code_prefill: bool = False) -
         # stop at the closing fence; then salvage-trim to a parseable file. Returns the
         # code wrapped back in a normal ```python block so the rest of the pipeline is
         # unchanged. (See README "Автоматическая проверка промптов".)
-        messages.append({"role": "assistant", "content": "```python\n"})
+        messages.append({"role": "assistant", "content": CODE_PREFILL})
         body_obj.pop("reasoning_effort", None)
-        body_obj.update(temperature=0, frequency_penalty=0.4, presence_penalty=0.2, stop=["\n```"])
+        # A small frequency penalty guards against table loops; the structured __init__
+        # prefill already removes the need to inline tables, so keep it low or a long
+        # method's necessary repeated tokens get suppressed and the method truncates.
+        body_obj.update(temperature=0, frequency_penalty=0.1, presence_penalty=0.0, stop=["\n```"])
     body = json.dumps(body_obj).encode()
     req = urllib.request.Request(LLM_URL, data=body, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         d = json.load(r)
     msg = d["choices"][0]["message"]
     if code_prefill:
-        code = _salvage_python(msg.get("content") or "")
-        if code:
+        content = msg.get("content") or ""
+        code = _salvage_python(content)
+        if "class Lemmatizer" not in code:  # server did not echo the prefilled skeleton
+            code = _salvage_python(CODE_PREFILL[len("```python\n"):] + content)
+        if code and "class Lemmatizer" in code:
             return f"```python\n{code}\n```"
         return call_llm(prompt_text, timeout=timeout, code_prefill=False)  # fallback: plain call
     return msg.get("content") or msg.get("reasoning_content") or ""
@@ -293,17 +452,20 @@ def run_quality(model_output: str, iso) -> dict:
     needs = _needs_attachments(code)
     # Prefer real UD gold (natural surface forms) when a treebank is staged for this
     # language at LP_UD_GOLD/<iso>.conllu; fall back to lingua-rules paradigms otherwise.
-    ud_dir = os.environ.get("LP_UD_GOLD", "")
-    ud_file = os.path.join(ud_dir, iso + ".conllu") if ud_dir else ""
-    if ud_file and os.path.exists(ud_file):
+    # Autonomous: stage an independent UD gold (test split) + a dev lexicon (train split)
+    # by downloading the treebank on the host; score with the dev lexicon fed to dev_path.
+    gold_path, dev_dir = _ensure_ud(iso)
+    if gold_path:
         try:
-            gold = eval_quality.build_gold_from_ud(ud_file)
+            gold = eval_quality.build_gold_from_ud(gold_path)
         except Exception:  # noqa: BLE001
             gold = []
         if gold:
-            q = eval_quality.score_quality(code, gold)
+            q = eval_quality.score_quality(code, gold, cwd=(dev_dir or None))
+            lexnote = " (dev lexicon: UD train split)" if dev_dir else " (no dev lexicon; rules only)"
             res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
-                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases")
+                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases{lexnote}")
+            res["unilemma"] = unilemma_baseline(iso, gold)
             _attach_note(res, needs)
             return res
     if not os.path.isdir(os.path.join(LINGUA_RULES, "tests", iso)):
@@ -325,6 +487,7 @@ def run_quality(model_output: str, iso) -> dict:
     q = eval_quality.score_quality(code, gold)
     res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
                detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} surface gold cases")
+    res["unilemma"] = unilemma_baseline(iso, gold)
     _attach_note(res, needs)
     return res
 
@@ -332,14 +495,24 @@ def run_quality(model_output: str, iso) -> dict:
 def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
-    rep = {"prompt": os.path.basename(path), "iso": iso}
+    iso_src = "prompt" if iso else ""
+    if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
+        iso = _iso_from_path(path)
+        iso_src = "path" if iso else ""
+    rep = {"prompt": os.path.basename(path), "iso": iso, "iso_src": iso_src}
     # A lemmatizer-generation prompt gets the reasoning-model code-prefill recipe so the
     # model emits a runnable lemmatizer instead of burning the budget on reasoning; other
     # prompts (ontology / use-case templates) take the plain call.
     is_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
     rep["prompt_kind"] = "lemmatizer" if is_lemma else "other"
+    # Autonomous blocker-solving: wrap a lemmatizer prompt so the model declares the
+    # language, performs every stage itself, inlines the data it needs, and emits the
+    # standard Lemmatizer API (resolves the no-language / multi-stage / wrong-API blockers).
+    send_text = prompt_text
+    if is_lemma and LP_AUTO and iso:
+        send_text = _autonomous_preamble(iso) + prompt_text
     try:
-        out = call_llm(prompt_text, code_prefill=is_lemma)
+        out = call_llm(send_text, code_prefill=is_lemma)
     except Exception as e:  # noqa: BLE001
         rep.update(status="llm_error", error=str(e)[:200]); return rep
     blocks = [b.strip() for b in CODE_BLOCK.findall(out) if b.strip()]
@@ -451,6 +624,13 @@ def to_markdown(reports):
         q = r.get("quality") or {}
         if q.get("detail"):
             detail.append(f"- **{r['prompt']}** (lemmatization quality): {q['detail']}")
+        if r.get("iso_src") == "path":
+            detail.append(f"- **{r['prompt']}**: language inferred from the MR folder as `{r.get('iso')}` "
+                          "(the prompt declared none)")
+        if q.get("unilemma"):
+            u = q["unilemma"]
+            detail.append(f"- **{r['prompt']}** (universal lemmatizer baseline, unilemma): "
+                          f"{int(u['acc']*100)}% on the same {u['n']} gold cases")
         if r.get("status") != "ok" and r.get("what_wrong"):
             failed = next((c["name"] for c in (r.get("diagnosis") or []) if not c["ok"]), "?")
             detail.append(f"- **{r['prompt']}** — fails **{failed}**: {r['what_wrong']} → **fix:** {r['what_change']}")
