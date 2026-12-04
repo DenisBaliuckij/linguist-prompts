@@ -561,12 +561,20 @@ def score_prompt(path: str) -> dict:
     elif blocks and rep["clingo_failed"] == 0:
         s += 40  # a valid lemmatizer we could not execute-test (no gold for this language)
     rep["score"] = s
-    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail
-    # (>= PROMPT_EVAL_MIN_ACCURACY; or simply "lemmatizes something" when no floor is set);
-    # otherwise fall back to "produced a valid Clingo lemmatizer".
+    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail.
+    # With an explicit PROMPT_EVAL_MIN_ACCURACY, use that absolute floor. Otherwise the
+    # lemmatizer must actually LEMMATIZE -- i.e. beat the identity baseline (returning the
+    # form unchanged) by a margin -- so a broken lemmatizer (near 0%) or a trivial
+    # `return form` (~identity baseline) is not passed just for being > 0.
     min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
+    ident = rep["quality"].get("identity_baseline")
     if quality_acc is not None:
-        ok = quality_acc >= min_acc if min_acc > 0 else quality_acc > 0
+        if min_acc > 0:
+            ok = quality_acc >= min_acc
+        elif ident is not None:
+            ok = quality_acc >= ident + 0.05
+        else:
+            ok = quality_acc > 0
     else:
         ok = bool(blocks) and rep["clingo_failed"] == 0
     rep["status"] = "ok" if ok else "needs_work"
@@ -586,7 +594,13 @@ def diagnose(rep: dict):
     ran = bool(q.get("ran"))
     acc = q.get("accuracy")
     clingo_ok = (rep.get("clingo_parsed", 0) or 0) > 0 and (rep.get("clingo_failed", 0) or 0) == 0
-    min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0) or 0.5
+    env_min = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
+    ident = q.get("identity_baseline")
+    # The pass bar: an explicit floor if set, else "beat the identity baseline + 5pts"
+    # (the lemmatizer must do better than returning the form unchanged).
+    min_acc = env_min if env_min > 0 else ((ident + 0.05) if ident is not None else 0.5)
+    bar_label = (f">={int(min_acc*100)}%" if env_min > 0 or ident is None
+                 else f">{int(ident*100)}% identity baseline")
     gates = [
         ("model responded", rep.get("status") != "llm_error",
          "the LLM call errored or timed out",
@@ -604,8 +618,8 @@ def diagnose(rep: dict):
         ("executed against gold", ran or clingo_ok,
          "could not be run against gold (no gold for the language, or a runtime/API error)",
          "stage a UD treebank (LP_UD_GOLD/<iso>.conllu) and fix any runtime/API mismatch"),
-        (f"lemmatizes correctly (>={int(min_acc*100)}%)", (acc is not None and acc >= min_acc),
-         (f"accuracy {int((acc or 0)*100)}% is below the {int(min_acc*100)}% bar" if acc is not None else "accuracy not measurable"),
+        (f"lemmatizes correctly ({bar_label})", (acc is not None and acc >= min_acc),
+         (f"accuracy {int((acc or 0)*100)}% does not clear the {bar_label} bar" if acc is not None else "accuracy not measurable"),
          "improve rule coverage and the lexicon, or supply the development lexicon the prompt expects"),
     ]
     crit = [{"name": n, "ok": bool(okx), "issue": iss, "fix": fx} for (n, okx, iss, fx) in gates]
