@@ -131,31 +131,59 @@ jobs:
           python3 -m pip install --quiet --only-binary=clingo ./.lingua-rules || true
 
       - name: Evaluate prompts
+        id: eval
         if: steps.sel.outputs.count != '0' && steps.health.outputs.ok == 'true'
         shell: bash
         run: |
           mapfile -t F < <(printf '%s\n' "${{ steps.sel.outputs.files }}" | grep .)
+          set +e
           python3 scripts/eval_prompt.py "${F[@]}" --out prompt_eval.md
+          rc=$?
+          set -e
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+          # "model did not respond": every evaluated prompt came back as llm_error and none
+          # produced a real verdict (ok/needs_work). Treat like a transient outage -> queue for
+          # retry instead of posting a dead-end comment (which the watcher would otherwise
+          # re-post every tick). A mixed result (some real verdicts) still posts normally.
+          if [ -f prompt_eval.md ] && grep -q 'llm_error' prompt_eval.md && ! grep -qE '\*\*(ok|needs_work)\*\*' prompt_eval.md; then
+            echo "llm_errored=true" >> "$GITHUB_OUTPUT"
+            echo "model did not respond (all prompts llm_error); will queue for retry."
+          else
+            echo "llm_errored=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Post results as MR comment
-        if: always() && steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != ''
+        if: always() && steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != '' && steps.eval.outputs.llm_errored != 'true'
         shell: bash
         run: gh pr comment "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --body-file prompt_eval.md
 
-      - name: Clear retry label on success
-        if: steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != ''
+      - name: Clear retry label (model responded)
+        # always(): a needs_work verdict makes the eval step report non-zero, which would
+        # otherwise SKIP this and leave the MR queued -> re-dispatched forever. Clear whenever
+        # the model actually produced a verdict.
+        if: always() && steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != '' && steps.eval.outputs.llm_errored != 'true'
         shell: bash
         run: gh pr edit "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --remove-label eval-pending 2>/dev/null || true
 
-      - name: Queue MR for retry (LLM unavailable)
-        if: steps.sel.outputs.count != '0' && steps.health.outputs.ok != 'true' && steps.pr.outputs.num != ''
+      - name: Queue MR for retry (LLM unavailable or no response)
+        if: always() && steps.sel.outputs.count != '0' && steps.pr.outputs.num != '' && (steps.health.outputs.ok != 'true' || steps.eval.outputs.llm_errored == 'true')
         shell: bash
         run: |
           gh label create eval-pending --repo "${{ github.repository }}" \
-            --color FBCA04 --description "Prompt eval deferred: corpus-host LLM was down; auto-runs when it is back" 2>/dev/null || true
+            --color FBCA04 --description "Prompt eval deferred: corpus-host LLM was unavailable; auto-runs when it is back" 2>/dev/null || true
           gh pr edit "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --add-label eval-pending
-          echo "::notice::corpus-host LLM unavailable -- PR #${{ steps.pr.outputs.num }} labeled 'eval-pending'; the retry watcher will evaluate it when the model is back."
-          echo "LLM unavailable; PR #${{ steps.pr.outputs.num }} queued (label eval-pending)." >> "$GITHUB_STEP_SUMMARY"
+          reason="was unreachable"; [ "${{ steps.eval.outputs.llm_errored }}" = "true" ] && reason="did not respond (llm_error)"
+          echo "::notice::corpus-host LLM $reason -- PR #${{ steps.pr.outputs.num }} labeled 'eval-pending'; the retry watcher will re-evaluate when the model is back."
+          echo "LLM $reason; PR #${{ steps.pr.outputs.num }} queued (label eval-pending)." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Quality gate (fail the run on a failing verdict)
+        # Preserve the harness gate: a needs_work verdict fails the check. Skipped when the
+        # model didn't respond (that path is queued, not failed) or when the eval passed.
+        if: always() && steps.eval.outputs.llm_errored != 'true' && steps.eval.outputs.rc != '' && steps.eval.outputs.rc != '0'
+        shell: bash
+        run: |
+          echo "::error::prompt evaluation reported a failing verdict (eval_prompt.py exit ${{ steps.eval.outputs.rc }}); see the posted report."
+          exit 1
 
       - name: Job summary
         if: always()
