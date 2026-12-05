@@ -252,6 +252,53 @@ def score_quality(lemmatizer_code: str, gold: list, cwd: str | None = None) -> d
     return rep
 
 
+def lexicon_floor(gold: list, dev_dir: str | None) -> float | None:
+    """Accuracy of a do-NOTHING lemmatizer that only looks the form up in the supplied
+    dev lexicon (development.tsv) and returns the form unchanged on a miss. This is what
+    ANY runnable class scores for free, because the grader's skeleton __init__ loads that
+    lexicon. A generated lemmatizer only demonstrates real morphology if it clears this
+    line; a score BELOW it means the generated rules destroyed correct lexicon hits.
+    Returns None when no dev lexicon is available."""
+    if not dev_dir:
+        return None
+    tsv = os.path.join(dev_dir, "development.tsv")
+    if not os.path.exists(tsv):
+        return None
+    lex, anyf = {}, {}
+    try:
+        with open(tsv, encoding="utf-8") as f:
+            for line in f:
+                p = line.rstrip("\n").split("\t")
+                if len(p) >= 2:
+                    lex[(p[0].lower(), p[2] if len(p) > 2 else "_")] = p[1]
+                    anyf.setdefault(p[0].lower(), p[1])
+    except Exception:  # noqa: BLE001
+        return None
+    if not gold:
+        return None
+    hit = 0
+    for c in gold:
+        v = lex.get((c["form"].lower(), c["upos"]))
+        if v is None:
+            v = anyf.get(c["form"].lower())
+        pred = v if v is not None else c["form"]
+        if nfc(pred) == nfc(c["lemma"]):
+            hit += 1
+    return round(hit / len(gold), 4)
+
+
+def rules_only_accuracy(code: str, gold: list) -> float | None:
+    """Re-score the generated lemmatizer with the dev lexicon WITHHELD (run in an empty
+    dir so development.tsv is not found), so only the model's OWN inlined rules/data
+    count. The cleanest measure of what the prompt + model actually contribute."""
+    try:
+        empty = tempfile.mkdtemp(prefix="nolex_")
+        q = score_quality(code, gold, cwd=empty)
+        return q.get("accuracy")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--code", required=True, help="model output (.md/.txt) or a .py lemmatizer")
