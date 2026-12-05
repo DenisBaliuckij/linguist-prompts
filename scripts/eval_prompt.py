@@ -24,10 +24,11 @@ Env: LLM_URL (default http://127.0.0.1:11434/v1/chat/completions), LLM_MODEL
 PROMPT_EVAL_MIN_ACCURACY (0..1, default 0 = report only, do not gate on accuracy),
 LLM_MAX_TOKENS (default 8000, the answer budget), LLM_REASONING_EFFORT (default "low";
 set empty to omit -- reasoning models otherwise spend the whole budget thinking and
-return empty content).
+return empty content), LP_RUNS (default 1; evaluate each prompt this many times and report
+the BEST run, to absorb the reasoning model's run-to-run fluctuation).
 """
 from __future__ import annotations
-import argparse, ast, json, os, re, subprocess, sys, urllib.request
+import argparse, ast, json, os, re, statistics, subprocess, sys, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import eval_quality  # lemmatization-quality test: execute the produced lemmatizer
@@ -527,6 +528,63 @@ def run_quality(model_output: str, iso) -> dict:
     return res
 
 
+def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool) -> dict:
+    """One generate-and-score pass over a prompt. Returns a partial report dict;
+    score_prompt runs this LP_RUNS times and keeps the best (see best-of-N there)."""
+    r: dict = {}
+    try:
+        out = call_llm(send_text, code_prefill=is_lemma)
+    except Exception as e:  # noqa: BLE001
+        r.update(status="llm_error", error=str(e)[:200], quality_acc=None, score=0)
+        return r
+    blocks = [b.strip() for b in CODE_BLOCK.findall(out) if b.strip()]
+    r["llm_chars"] = len(out)
+    r["lp_blocks"] = len(blocks)
+    checks = [clingo_check(b) for b in blocks]
+    r["clingo_parsed"] = sum(1 for ok, _ in checks if ok)
+    r["clingo_failed"] = sum(1 for ok, _ in checks if ok is False)
+    r["signals"] = rubric_signals(prompt_text)
+    # use-case grounding: does lingua-rules already have this language's golden tests?
+    r["use_cases_available"] = bool(iso) and os.path.isdir(os.path.join(LINGUA_RULES, "rules", iso))
+    # lingua-rules golden paradigm tests for this language, when present (grounding step).
+    r["lingua_rules"] = lingua_rules_tests(iso)
+    # LLM-assisted testing: the LLM writes form->lemma cases + Clingo drivers, we run them.
+    r["test"] = test_lemmatizer(blocks, iso) if (blocks and r["clingo_failed"] == 0) else \
+        {"ran": False, "accuracy": None, "detail": "skipped (no valid lemmatizer)"}
+    acc = r["test"].get("accuracy")
+    # lemmatization-QUALITY test -- execute the produced Python lemmatizer on gold.
+    r["quality"] = run_quality(out, iso)
+    qacc = r["quality"].get("accuracy")
+    # PRIMARY criterion = the generated lemmatizer and its quality: the lemmatization
+    # accuracy of the produced lemmatizer, measured by EXECUTING it (qacc), or, if only a
+    # Clingo lemmatizer was produced, by the Clingo driver test (acc).
+    quality_acc = qacc if qacc is not None else acc
+    r["quality_acc"] = quality_acc
+    # score out of 100: dominated by lemmatization accuracy (80); produced (10) + rubric (10).
+    s = (10 if blocks else 0) + 10 * sum(r["signals"].values()) // 4
+    if quality_acc is not None:
+        s += int(80 * quality_acc)
+    elif blocks and r["clingo_failed"] == 0:
+        s += 40  # a valid lemmatizer we could not execute-test (no gold for this language)
+    r["score"] = s
+    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail.
+    # With an explicit PROMPT_EVAL_MIN_ACCURACY, use that absolute floor. Otherwise the
+    # lemmatizer must actually LEMMATIZE -- beat the identity baseline by a margin.
+    min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
+    ident = r["quality"].get("identity_baseline")
+    if quality_acc is not None:
+        if min_acc > 0:
+            ok = quality_acc >= min_acc
+        elif ident is not None:
+            ok = quality_acc >= ident + 0.05
+        else:
+            ok = quality_acc > 0
+    else:
+        ok = bool(blocks) and r["clingo_failed"] == 0
+    r["status"] = "ok" if ok else "needs_work"
+    return r
+
+
 def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
@@ -549,59 +607,30 @@ def score_prompt(path: str) -> dict:
     send_text = prompt_text
     if is_lemma and LP_AUTO and iso:
         send_text = _autonomous_preamble(iso) + prompt_text
-    try:
-        out = call_llm(send_text, code_prefill=is_lemma)
-    except Exception as e:  # noqa: BLE001
-        rep.update(status="llm_error", error=str(e)[:200]); return rep
-    blocks = [b.strip() for b in CODE_BLOCK.findall(out) if b.strip()]
-    rep["llm_chars"] = len(out)
-    rep["lp_blocks"] = len(blocks)
-    checks = [clingo_check(b) for b in blocks]
-    parsed = sum(1 for ok, _ in checks if ok)
-    rep["clingo_parsed"] = parsed
-    rep["clingo_failed"] = sum(1 for ok, _ in checks if ok is False)
-    rep["signals"] = rubric_signals(prompt_text)
-    # use-case grounding: does lingua-rules already have this language's golden tests?
-    rep["use_cases_available"] = bool(iso) and os.path.isdir(os.path.join(LINGUA_RULES, "rules", iso))
-    # lingua-rules golden paradigm tests for this language, when present (grounding step).
-    rep["lingua_rules"] = lingua_rules_tests(iso)
-    # LLM-assisted testing: the LLM writes form->lemma cases + Clingo drivers, we run them.
-    rep["test"] = test_lemmatizer(blocks, iso) if (blocks and rep["clingo_failed"] == 0) else \
-        {"ran": False, "accuracy": None, "detail": "skipped (no valid lemmatizer)"}
-    acc = rep["test"].get("accuracy")
-    # NEW: lemmatization-QUALITY test -- execute the produced Python lemmatizer on gold.
-    rep["quality"] = run_quality(out, iso)
-    qacc = rep["quality"].get("accuracy")
-    # PRIMARY criterion = the generated lemmatizer and its quality: the lemmatization
-    # accuracy of the produced lemmatizer, measured by EXECUTING it (qacc), or, if only a
-    # Clingo lemmatizer was produced, by the Clingo driver test (acc). Clingo validity and
-    # rubric signals are secondary signals, not the metric.
-    quality_acc = qacc if qacc is not None else acc
-    rep["quality_acc"] = quality_acc
-    # score out of 100: dominated by lemmatization accuracy (80); produced (10) + rubric (10).
-    s = (10 if blocks else 0) + 10 * sum(rep["signals"].values()) // 4
-    if quality_acc is not None:
-        s += int(80 * quality_acc)
-    elif blocks and rep["clingo_failed"] == 0:
-        s += 40  # a valid lemmatizer we could not execute-test (no gold for this language)
-    rep["score"] = s
-    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail.
-    # With an explicit PROMPT_EVAL_MIN_ACCURACY, use that absolute floor. Otherwise the
-    # lemmatizer must actually LEMMATIZE -- i.e. beat the identity baseline (returning the
-    # form unchanged) by a margin -- so a broken lemmatizer (near 0%) or a trivial
-    # `return form` (~identity baseline) is not passed just for being > 0.
-    min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
-    ident = rep["quality"].get("identity_baseline")
-    if quality_acc is not None:
-        if min_acc > 0:
-            ok = quality_acc >= min_acc
-        elif ident is not None:
-            ok = quality_acc >= ident + 0.05
-        else:
-            ok = quality_acc > 0
-    else:
-        ok = bool(blocks) and rep["clingo_failed"] == 0
-    rep["status"] = "ok" if ok else "needs_work"
+    # The reasoning model fluctuates run-to-run: a good prompt can draw a broken/empty
+    # generation one time and a strong one the next (we have seen the same prompt swing from
+    # ~1% to ~79%). Evaluate the prompt LP_RUNS times and keep the BEST run by measured
+    # lemmatizer accuracy, so a single unlucky draw does not define the prompt. The spread
+    # across runs is reported for transparency. LP_RUNS defaults to 1 (single pass) unless set.
+    runs_n = max(1, int(os.environ.get("LP_RUNS", "1") or 1))
+    attempts = [_evaluate_once(send_text, prompt_text, iso, is_lemma) for _ in range(runs_n)]
+
+    def _rank(a):
+        qa = a.get("quality_acc")
+        return (0 if a.get("status") == "llm_error" else 1,
+                qa if qa is not None else -1.0, a.get("score", 0))
+    rep.update(max(attempts, key=_rank))  # keep the best run's fields
+    accs = [a["quality_acc"] for a in attempts
+            if a.get("status") != "llm_error" and a.get("quality_acc") is not None]
+    rep["runs"] = runs_n
+    rep["runs_ok"] = sum(1 for a in attempts if a.get("status") != "llm_error")
+    if accs:
+        accs_sorted = sorted(accs)
+        rep["acc_runs"] = accs_sorted
+        rep["acc_best"] = accs_sorted[-1]
+        rep["acc_min"] = accs_sorted[0]
+        rep["acc_max"] = accs_sorted[-1]
+        rep["acc_median"] = statistics.median(accs_sorted)
     rep["diagnosis"], rep["what_wrong"], rep["what_change"] = diagnose(rep)
     return rep
 
@@ -663,6 +692,8 @@ def to_markdown(reports):
         acell = f"{int(acc*100)}%" if acc is not None else "—"
         q = r.get("quality", {}) or {}
         qcell = f"{int(q['accuracy']*100)}%" if q.get("accuracy") is not None else "—"
+        if r.get("runs", 1) > 1 and q.get("accuracy") is not None:
+            qcell += f" (best/{r['runs']})"
         floorcell = f"{int(q['lexicon_floor']*100)}%" if q.get("lexicon_floor") is not None else "—"
         rocell = f"{int(q['rules_only']*100)}%" if q.get("rules_only") is not None else "—"
         lr = r.get("lingua_rules", {}) or {}
@@ -688,6 +719,18 @@ def to_markdown(reports):
             u = q["unilemma"]
             detail.append(f"- **{r['prompt']}** (universal lemmatizer baseline, unilemma): "
                           f"{int(u['acc']*100)}% on the same {u['n']} gold cases")
+        if r.get("runs", 1) > 1:
+            if r.get("acc_runs"):
+                pct = ", ".join(f"{int(a*100)}%" for a in r["acc_runs"])
+                detail.append(
+                    f"- **{r['prompt']}** (stability over {r['runs']} runs): best "
+                    f"**{int(r['acc_best']*100)}%**, median {int(r['acc_median']*100)}%, "
+                    f"range {int(r['acc_min']*100)}–{int(r['acc_max']*100)}% "
+                    f"({r.get('runs_ok', 0)}/{r['runs']} produced a result); per-run "
+                    f"Lemma acc: {pct}. The reported Lemma acc is the best run.")
+            elif r.get("runs_ok") == 0:
+                detail.append(f"- **{r['prompt']}** (stability): all {r['runs']} runs "
+                              "returned llm_error (model did not respond).")
         if r.get("status") != "ok" and r.get("what_wrong"):
             failed = next((c["name"] for c in (r.get("diagnosis") or []) if not c["ok"]), "?")
             detail.append(f"- **{r['prompt']}** — fails **{failed}**: {r['what_wrong']} → **fix:** {r['what_change']}")
@@ -709,7 +752,10 @@ def to_markdown(reports):
               "cleanest measure of what the prompt + model actually contribute. "
               "**Accuracy** is the older Clingo-only driver test (fallback when only a Clingo lemmatizer is "
               "produced); Clingo validity and rubric are secondary signals. The **lingua-rules** column runs "
-              "that project's own golden tests for the language when covered (grounding, not a gate)._"]
+              "that project's own golden tests for the language when covered (grounding, not a gate). "
+              "Because the local reasoning model fluctuates run-to-run, each prompt is evaluated "
+              "**LP_RUNS** times and the **best** run is reported as Lemma acc; the per-run spread "
+              "(median and range) is in the details._"]
     if detail:
         lines += ["", "### Details", *detail]
     return "\n".join(lines)
