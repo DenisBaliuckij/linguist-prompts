@@ -17,6 +17,14 @@ concurrency:
   group: prompt-eval-retry
   cancel-in-progress: false
 
+# Needs actions:write to re-dispatch prompt-eval via `gh workflow run` (a GITHUB_TOKEN
+# workflow_dispatch does start a run — it is the documented exception to recursion
+# prevention), and pull-requests:read to list the queued MRs.
+permissions:
+  contents: read
+  actions: write
+  pull-requests: read
+
 jobs:
   drain:
     runs-on: [self-hosted, linguist-eval]

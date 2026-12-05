@@ -35,6 +35,14 @@ concurrency:
   group: prompt-eval-${{ github.event.pull_request.number || inputs.pr || github.ref }}
   cancel-in-progress: true
 
+# The GITHUB_TOKEN needs write to comment on the PR and to manage the eval-pending label;
+# without this the default token is read-only and `gh pr comment` fails with
+# "Resource not accessible by integration".
+permissions:
+  contents: read
+  pull-requests: write   # post the evaluation comment
+  issues: write          # create + add/remove the `eval-pending` label
+
 jobs:
   evaluate:
     runs-on: [self-hosted, linguist-eval]
