@@ -108,11 +108,19 @@ jobs:
         if: steps.sel.outputs.count != '0' && steps.health.outputs.ok == 'true'
         shell: bash
         run: |
-          python3 -m pip install --quiet --upgrade "clingo>=5.6"
+          # clingo is OPTIONAL: the harness guards `import clingo` and simply skips Clingo
+          # validation when it is absent (Lemma acc is unaffected). The runner's Python (3.8)
+          # has no wheel for the newest clingo, so an unpinned `--upgrade clingo>=5.6` tries to
+          # build from source and fails the job. Install a wheel only, pinned to a line that
+          # ships a cp38 wheel (5.6.x), and never fail the step over it.
+          python3 -m pip install --quiet --only-binary=:all: "clingo>=5.6,<5.7" \
+            || echo "::warning::clingo wheel unavailable for this Python; Clingo validation will be skipped (Lemma acc is unaffected)."
           rm -rf .lingua-rules
           git clone --depth=1 https://github.com/DenisBaliuckij/lingua-rules .lingua-rules || true
           # Install the lingua-rules CLI so its golden paradigm tests can run as a step.
-          python3 -m pip install --quiet ./.lingua-rules || true
+          # lingua-rules itself is a local source tree (must build), but constrain clingo to a
+          # wheel so resolving its deps never triggers a clingo source build.
+          python3 -m pip install --quiet --only-binary=clingo ./.lingua-rules || true
 
       - name: Evaluate prompts
         if: steps.sel.outputs.count != '0' && steps.health.outputs.ok == 'true'
