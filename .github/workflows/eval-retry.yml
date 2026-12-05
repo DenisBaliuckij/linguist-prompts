@@ -1,0 +1,56 @@
+name: Prompt eval retry (queued)
+# Drains the prompt-eval retry queue. An MR gets labeled `eval-pending` by prompt-eval.yml
+# when the corpus-host LLM was unreachable at evaluation time. This watcher runs on the
+# self-hosted runner -- so it only executes while the host is up -- then probes the model
+# and, if it is back, re-dispatches prompt-eval for every queued MR. If the model is still
+# down it exits quietly and tries again on the next tick. Net effect: a queued MR is
+# evaluated as soon as BOTH the host and the model are back.
+#
+# Host down -> the runner is offline, so these scheduled runs queue (and expire after ~24h);
+# when the host returns the most recent one runs and drains the queue.
+on:
+  schedule:
+    - cron: "*/20 * * * *"   # every 20 min
+  workflow_dispatch: {}      # manual drain
+
+concurrency:
+  group: prompt-eval-retry
+  cancel-in-progress: false
+
+jobs:
+  drain:
+    runs-on: [self-hosted, linguist-eval]
+    env:
+      LLM_URL: http://127.0.0.1:11434/v1/chat/completions
+      LLM_MODEL: qwen3.8:27b-mtp-128k
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Probe corpus-host LLM
+        id: health
+        shell: bash
+        run: |
+          code=$(curl -s -m 25 -o /dev/null -w '%{http_code}' \
+            -X POST "$LLM_URL" -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" 2>/dev/null || echo 000)
+          echo "probe HTTP $code"
+          if [ "$code" = "200" ]; then echo "ok=true" >> "$GITHUB_OUTPUT"; else echo "ok=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Dispatch queued MRs
+        if: steps.health.outputs.ok == 'true'
+        shell: bash
+        run: |
+          mapfile -t PRS < <(gh pr list --repo "${{ github.repository }}" --state open \
+            --label eval-pending --json number --jq '.[].number')
+          if [ "${#PRS[@]}" -eq 0 ]; then echo "retry queue empty"; exit 0; fi
+          echo "draining ${#PRS[@]} queued MR(s): ${PRS[*]}"
+          for n in "${PRS[@]}"; do
+            echo "re-dispatching prompt-eval for PR #$n"
+            gh workflow run prompt-eval.yml --repo "${{ github.repository }}" \
+              -f pr="$n" -f scope=changed || true
+            echo "- re-dispatched prompt-eval for PR #$n" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Model still down
+        if: steps.health.outputs.ok != 'true'
+        shell: bash
+        run: echo "::notice::corpus-host LLM still unavailable; eval-pending MRs stay queued for the next tick."
