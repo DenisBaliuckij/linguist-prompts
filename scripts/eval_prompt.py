@@ -130,7 +130,11 @@ def _ensure_ud(iso: str):
             shutil.copy(test, gold)
         if train and eval_quality is not None and not os.path.exists(dev_tsv):
             try:
-                pairs = eval_quality.build_gold_from_ud(train, cap=3000)
+                # Full training lexicon: keep uninflected forms too and cover all distinct
+                # types (dedup), so lexicon lookup reflects a realistic resource, not a
+                # 3k inflected-only slice that misses most vocabulary.
+                pairs = eval_quality.build_gold_from_ud(
+                    train, cap=200000, keep_identity=True, dedup=True)
                 if pairs:
                     os.makedirs(dev_dir, exist_ok=True)
                     with open(dev_tsv, "w", encoding="utf-8") as f:
@@ -463,8 +467,15 @@ def run_quality(model_output: str, iso) -> dict:
         if gold:
             q = eval_quality.score_quality(code, gold, cwd=(dev_dir or None))
             lexnote = " (dev lexicon: UD train split)" if dev_dir else " (no dev lexicon; rules only)"
+            infl = q.get("inflected_accuracy"); base = q.get("identity_baseline")
+            extra = ""
+            if infl is not None:
+                extra += f"; inflected-only {int(100*infl)}% ({q.get('exact_inflected',0)}/{q.get('n_inflected',0)})"
+            if base is not None:
+                extra += f"; identity baseline {int(100*base)}%"
             res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
-                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact on {len(gold)} UD gold cases{lexnote}")
+                       inflected_accuracy=infl, identity_baseline=base,
+                       detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact (token-level lemma accuracy) on {len(gold)} UD gold cases{lexnote}{extra}")
             res["unilemma"] = unilemma_baseline(iso, gold)
             _attach_note(res, needs)
             return res
@@ -550,12 +561,20 @@ def score_prompt(path: str) -> dict:
     elif blocks and rep["clingo_failed"] == 0:
         s += 40  # a valid lemmatizer we could not execute-test (no gold for this language)
     rep["score"] = s
-    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail
-    # (>= PROMPT_EVAL_MIN_ACCURACY; or simply "lemmatizes something" when no floor is set);
-    # otherwise fall back to "produced a valid Clingo lemmatizer".
+    # gate: when we can measure the lemmatizer's accuracy, that is what decides pass/fail.
+    # With an explicit PROMPT_EVAL_MIN_ACCURACY, use that absolute floor. Otherwise the
+    # lemmatizer must actually LEMMATIZE -- i.e. beat the identity baseline (returning the
+    # form unchanged) by a margin -- so a broken lemmatizer (near 0%) or a trivial
+    # `return form` (~identity baseline) is not passed just for being > 0.
     min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
+    ident = rep["quality"].get("identity_baseline")
     if quality_acc is not None:
-        ok = quality_acc >= min_acc if min_acc > 0 else quality_acc > 0
+        if min_acc > 0:
+            ok = quality_acc >= min_acc
+        elif ident is not None:
+            ok = quality_acc >= ident + 0.05
+        else:
+            ok = quality_acc > 0
     else:
         ok = bool(blocks) and rep["clingo_failed"] == 0
     rep["status"] = "ok" if ok else "needs_work"
@@ -575,7 +594,13 @@ def diagnose(rep: dict):
     ran = bool(q.get("ran"))
     acc = q.get("accuracy")
     clingo_ok = (rep.get("clingo_parsed", 0) or 0) > 0 and (rep.get("clingo_failed", 0) or 0) == 0
-    min_acc = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0) or 0.5
+    env_min = float(os.environ.get("PROMPT_EVAL_MIN_ACCURACY", "0") or 0)
+    ident = q.get("identity_baseline")
+    # The pass bar: an explicit floor if set, else "beat the identity baseline + 5pts"
+    # (the lemmatizer must do better than returning the form unchanged).
+    min_acc = env_min if env_min > 0 else ((ident + 0.05) if ident is not None else 0.5)
+    bar_label = (f">={int(min_acc*100)}%" if env_min > 0 or ident is None
+                 else f">{int(ident*100)}% identity baseline")
     gates = [
         ("model responded", rep.get("status") != "llm_error",
          "the LLM call errored or timed out",
@@ -593,8 +618,8 @@ def diagnose(rep: dict):
         ("executed against gold", ran or clingo_ok,
          "could not be run against gold (no gold for the language, or a runtime/API error)",
          "stage a UD treebank (LP_UD_GOLD/<iso>.conllu) and fix any runtime/API mismatch"),
-        (f"lemmatizes correctly (>={int(min_acc*100)}%)", (acc is not None and acc >= min_acc),
-         (f"accuracy {int((acc or 0)*100)}% is below the {int(min_acc*100)}% bar" if acc is not None else "accuracy not measurable"),
+        (f"lemmatizes correctly ({bar_label})", (acc is not None and acc >= min_acc),
+         (f"accuracy {int((acc or 0)*100)}% does not clear the {bar_label} bar" if acc is not None else "accuracy not measurable"),
          "improve rule coverage and the lexicon, or supply the development lexicon the prompt expects"),
     ]
     crit = [{"name": n, "ok": bool(okx), "issue": iss, "fix": fx} for (n, okx, iss, fx) in gates]
@@ -644,12 +669,15 @@ def to_markdown(reports):
         if lr.get("ran"):
             detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
     lines += ["", "_The primary criterion is the **generated lemmatizer and its quality**: **Lemma acc** "
-              "EXECUTES the produced lemmatizer against gold `form→lemma` cases (built by inverting the "
-              "lingua-rules golden paradigms for the language) and reports exact-match accuracy. It drives "
-              "the score and the pass/fail gate. **Accuracy** is the older Clingo-only driver test (fallback "
-              "when only a Clingo lemmatizer is produced); Clingo validity and rubric are secondary signals. "
-              "The **lingua-rules** column runs that project's own golden tests for the language when covered "
-              "(grounding, not a gate)._"]
+              "EXECUTES the produced lemmatizer against held-out gold `form→lemma` cases (a UD test split, "
+              "or inverted lingua-rules paradigms) and reports **standard token-level exact-match accuracy** "
+              "— every token counts, including uninflected ones a lemmatizer must return unchanged, matching "
+              "how UD lemmatization accuracy is normally reported. The detail line also gives the "
+              "**inflected-only** accuracy (hard cases where form ≠ lemma) and the **identity baseline** "
+              "(a trivial `return form`), so the lift is visible. It drives the score and the pass/fail gate. "
+              "**Accuracy** is the older Clingo-only driver test (fallback when only a Clingo lemmatizer is "
+              "produced); Clingo validity and rubric are secondary signals. The **lingua-rules** column runs "
+              "that project's own golden tests for the language when covered (grounding, not a gate)._"]
     if detail:
         lines += ["", "### Details", *detail]
     return "\n".join(lines)

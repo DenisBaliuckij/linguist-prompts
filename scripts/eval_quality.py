@@ -162,9 +162,22 @@ def build_gold_from_lingua_rules(root: str, iso: str, cap: int = 400, strict: bo
     return uniq[:cap]
 
 
-def build_gold_from_ud(conllu_path: str, cap: int = 400):
-    """Preferred, reliable gold: real surface form->lemma pairs from a UD .conllu file
-    (integer-id syntactic words, skip PUNCT/SYM/NUM/X, non-trivial where form != lemma)."""
+def build_gold_from_ud(conllu_path: str, cap: int = 1500,
+                       keep_identity: bool = True, dedup: bool = False):
+    """Real surface form->lemma pairs from a UD .conllu file (integer-id syntactic words,
+    skip PUNCT/SYM/NUM/X).
+
+    Defaults build a STANDARD token-level lemmatization gold, matching how UD lemma
+    accuracy is normally reported:
+      * keep_identity=True  -- keep tokens where form==lemma (uninflected words). These
+        are a large, legitimate part of lemmatization (a lemmatizer must return them
+        unchanged); dropping them turns the metric into "accuracy on inflected forms
+        only", which understates real accuracy ~3x.
+      * dedup=False         -- keep every token occurrence, so frequent words carry their
+        natural weight (token accuracy, not deduplicated type accuracy).
+    For a LEXICON (training resource) pass dedup=True and a large cap: there the goal is
+    coverage of distinct forms, not a frequency-weighted sample.
+    """
     skip = {"PUNCT", "SYM", "NUM", "X"}
     cases, seen = [], set()
     for line in open(conllu_path, encoding="utf-8", errors="replace"):
@@ -177,12 +190,13 @@ def build_gold_from_ud(conllu_path: str, cap: int = 400):
         form, lemma, upos, feats = cols[1], cols[2], cols[3], cols[5]
         if upos in skip or not form or not lemma or lemma == "_":
             continue
-        if form.lower() == lemma.lower():
+        if not keep_identity and form.lower() == lemma.lower():
             continue
-        k = (form, upos, lemma)
-        if k in seen:
-            continue
-        seen.add(k)
+        if dedup:
+            k = (form, upos, lemma)
+            if k in seen:
+                continue
+            seen.add(k)
         cases.append({"form": form, "lemma": lemma, "upos": upos, "features": feats or "_"})
     return cases[:cap]
 
@@ -202,8 +216,17 @@ def score_quality(lemmatizer_code: str, gold: list, cwd: str | None = None) -> d
             os.chdir(old)
         return rep
     by = collections.defaultdict(lambda: [0, 0]); n = exact = exc = 0
+    # Secondary signals: accuracy on INFLECTED forms only (form != lemma, the hard cases
+    # that need real morphology) and the IDENTITY baseline (score of a trivial
+    # `return form`), so "token accuracy" can be read as lift over trivial, not in a vacuum.
+    n_infl = exact_infl = ident_correct = 0
     for c in gold:
         n += 1; u = c["upos"]
+        is_infl = nfc(c["form"].lower()) != nfc(c["lemma"].lower())
+        if is_infl:
+            n_infl += 1
+        if nfc(c["form"]) == nfc(c["lemma"]):
+            ident_correct += 1
         try:
             try:
                 res = fn(c["form"], u, c.get("features", "_"))
@@ -215,9 +238,14 @@ def score_quality(lemmatizer_code: str, gold: list, cwd: str | None = None) -> d
         by[u][1] += 1
         if pred is not None and nfc(str(pred)) == nfc(c["lemma"]):
             exact += 1; by[u][0] += 1
+            if is_infl:
+                exact_infl += 1
     if cwd:
         os.chdir(old)
     rep.update(ran=True, n=n, exact=exact, exceptions=exc,
+               n_inflected=n_infl, exact_inflected=exact_infl,
+               inflected_accuracy=round(exact_infl / n_infl, 4) if n_infl else None,
+               identity_baseline=round(ident_correct / n, 4) if n else None,
                accuracy=round(exact / n, 4) if n else None,
                by_upos={u: {"correct": v[0], "total": v[1],
                             "acc": round(v[0] / v[1], 3) if v[1] else None} for u, v in sorted(by.items())})
