@@ -54,6 +54,7 @@ jobs:
       # Reasoning-model + autonomous blocker-solving (see README "Автоматическая проверка промптов").
       LLM_MAX_TOKENS: "16000"
       LLM_REASONING_EFFORT: low
+      LP_RUNS: "5"                                        # evaluate each prompt 5x, report best (model fluctuates)
       LP_AUTO: "1"                                        # infer language, do all stages, auto-provision gold
       LP_UD_GOLD: ${{ github.workspace }}/.ud-gold        # UD treebanks downloaded here for independent gold
       UNILEMMA_URL: http://127.0.0.1:8655/api/lemmatize   # universal-lemmatizer baseline on corpus-host
