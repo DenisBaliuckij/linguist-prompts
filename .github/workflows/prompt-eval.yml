@@ -11,6 +11,13 @@ name: Prompt evaluation
 #   * workflow_dispatch with `pr`                 -- manual re-run for an open MR: checks it
 #     out, evaluates its changed prompts, comments on it.
 #   * workflow_dispatch without `pr` (scope=all)  -- evaluates every prompt in the ref.
+#
+# Availability / queueing:
+#   * corpus-host down  -- the self-hosted runner is offline, so GitHub queues the job and
+#     runs it as soon as the runner reconnects (native self-hosted behaviour, ~24h window).
+#   * LLM down (host up) -- the job health-probes the router; if it stays unreachable the MR
+#     is labeled `eval-pending` and the job exits cleanly (no failure comment). The companion
+#     `eval-retry.yml` watcher re-dispatches every `eval-pending` MR once the model is back.
 on:
   pull_request:
     paths: ["Prompts/**", "languages/**"]
@@ -22,6 +29,11 @@ on:
       scope:
         description: "changed | all"
         default: "changed"
+
+# One evaluation per MR at a time; a newer push supersedes an in-flight run for the same MR.
+concurrency:
+  group: prompt-eval-${{ github.event.pull_request.number || inputs.pr || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   evaluate:
@@ -63,18 +75,37 @@ jobs:
         run: |
           PR="${{ steps.pr.outputs.num }}"
           SCOPE="${{ inputs.scope }}"; [ -z "$SCOPE" ] && SCOPE=changed
+          # Match prompt files by name in Latin OR Cyrillic (e.g. "Промпты …", "лемматизатор").
+          NAME_RE='prompt|[Пп]ромпт|[Лл]емматиз'
           if [ -n "$PR" ] && [ "$SCOPE" != "all" ]; then
-            FILES=$(git diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE 'prompt' | grep -ivE '\.(ya?ml|json|tsv|csv)$' || true)
+            FILES=$(git diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE "$NAME_RE" | grep -ivE '\.(ya?ml|json|tsv|csv)$' || true)
           else
-            FILES=$( { find Prompts -type f 2>/dev/null; find languages -type f -iname '*prompt*' 2>/dev/null; } | sort -u | grep -ivE '\.(ya?ml|json|tsv|csv)$' )
+            FILES=$( { find Prompts -type f 2>/dev/null; find languages -type f 2>/dev/null | grep -iE "$NAME_RE"; } | sort -u | grep -ivE '\.(ya?ml|json|tsv|csv)$' )
           fi
           # Note: a prompt file must be text asking the model to BUILD a lemmatizer; gold
           # datasets (development/holdout YAML, TSV/CSV/JSON) are inputs, not prompts.
           echo "count=$(printf '%s\n' "$FILES" | grep -c . || true)" >> "$GITHUB_OUTPUT"
           { echo 'files<<__EOF__'; printf '%s\n' "$FILES"; echo '__EOF__'; } >> "$GITHUB_OUTPUT"
 
-      - name: Prepare deps + lingua-rules checkout
+      - name: Check corpus-host LLM is reachable
+        id: health
         if: steps.sel.outputs.count != '0'
+        shell: bash
+        run: |
+          ok=false
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -m 25 -o /tmp/lp_probe.json -w '%{http_code}' \
+              -X POST "$LLM_URL" -H 'Content-Type: application/json' \
+              -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" 2>/dev/null || echo 000)
+            if [ "$code" = "200" ]; then ok=true; break; fi
+            echo "LLM probe $i/6: HTTP $code -- model warming or contended; retrying in 30s"
+            sleep 30
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          if [ "$ok" = "true" ]; then echo "LLM endpoint healthy."; else echo "::warning::LLM endpoint unavailable after retries; MR will be queued."; fi
+
+      - name: Prepare deps + lingua-rules checkout
+        if: steps.sel.outputs.count != '0' && steps.health.outputs.ok == 'true'
         shell: bash
         run: |
           python3 -m pip install --quiet --upgrade "clingo>=5.6"
@@ -84,16 +115,31 @@ jobs:
           python3 -m pip install --quiet ./.lingua-rules || true
 
       - name: Evaluate prompts
-        if: steps.sel.outputs.count != '0'
+        if: steps.sel.outputs.count != '0' && steps.health.outputs.ok == 'true'
         shell: bash
         run: |
           mapfile -t F < <(printf '%s\n' "${{ steps.sel.outputs.files }}" | grep .)
           python3 scripts/eval_prompt.py "${F[@]}" --out prompt_eval.md
 
       - name: Post results as MR comment
-        if: always() && steps.sel.outputs.count != '0' && steps.pr.outputs.num != ''
+        if: always() && steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != ''
         shell: bash
         run: gh pr comment "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --body-file prompt_eval.md
+
+      - name: Clear retry label on success
+        if: steps.health.outputs.ok == 'true' && steps.sel.outputs.count != '0' && steps.pr.outputs.num != ''
+        shell: bash
+        run: gh pr edit "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --remove-label eval-pending 2>/dev/null || true
+
+      - name: Queue MR for retry (LLM unavailable)
+        if: steps.sel.outputs.count != '0' && steps.health.outputs.ok != 'true' && steps.pr.outputs.num != ''
+        shell: bash
+        run: |
+          gh label create eval-pending --repo "${{ github.repository }}" \
+            --color FBCA04 --description "Prompt eval deferred: corpus-host LLM was down; auto-runs when it is back" 2>/dev/null || true
+          gh pr edit "${{ steps.pr.outputs.num }}" --repo "${{ github.repository }}" --add-label eval-pending
+          echo "::notice::corpus-host LLM unavailable -- PR #${{ steps.pr.outputs.num }} labeled 'eval-pending'; the retry watcher will evaluate it when the model is back."
+          echo "LLM unavailable; PR #${{ steps.pr.outputs.num }} queued (label eval-pending)." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Job summary
         if: always()
