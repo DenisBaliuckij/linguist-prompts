@@ -468,13 +468,37 @@ def run_quality(model_output: str, iso) -> dict:
             q = eval_quality.score_quality(code, gold, cwd=(dev_dir or None))
             lexnote = " (dev lexicon: UD train split)" if dev_dir else " (no dev lexicon; rules only)"
             infl = q.get("inflected_accuracy"); base = q.get("identity_baseline")
+            # Decompose the headline token accuracy so the generated lemmatizer's REAL
+            # contribution is visible (the dev lexicon otherwise dominates the number):
+            #   lexicon_floor -- a pure dev-lexicon lookup + identity fallback, the score
+            #                    any runnable class gets for free from the loaded lexicon.
+            #   rules_only    -- the same lemmatizer with the dev lexicon WITHHELD, so only
+            #                    the model's own inlined rules/data count.
+            floor = eval_quality.lexicon_floor(gold, dev_dir) if dev_dir else None
+            rules_only = eval_quality.rules_only_accuracy(code, gold) if q.get("ran") else None
+            acc = q.get("accuracy")
             extra = ""
             if infl is not None:
                 extra += f"; inflected-only {int(100*infl)}% ({q.get('exact_inflected',0)}/{q.get('n_inflected',0)})"
             if base is not None:
                 extra += f"; identity baseline {int(100*base)}%"
-            res.update(ran=q.get("ran", False), accuracy=q.get("accuracy"), n=q.get("n", 0),
+            if floor is not None:
+                extra += f"; lexicon floor {int(100*floor)}%"
+            if rules_only is not None:
+                extra += f"; rules-only {int(100*rules_only)}%"
+            # Net contribution of the generated morphology over the free lexicon floor.
+            if floor is not None and acc is not None:
+                lift = acc - floor
+                if lift < -0.005:
+                    extra += (f" — ⚠ the generated rules are NET-NEGATIVE: {int(100*acc)}% is "
+                              f"{int(100*abs(lift))}pts BELOW the {int(100*floor)}% lexicon floor "
+                              "(the model's rules overrode correct lexicon hits)")
+                elif lift < 0.01:
+                    extra += (" — note: the generated rules add ~nothing over the lexicon floor "
+                              "(the score is essentially free lexicon lookup)")
+            res.update(ran=q.get("ran", False), accuracy=acc, n=q.get("n", 0),
                        inflected_accuracy=infl, identity_baseline=base,
+                       lexicon_floor=floor, rules_only=rules_only,
                        detail=q.get("error") or f"{q.get('exact', 0)}/{q.get('n', 0)} exact (token-level lemma accuracy) on {len(gold)} UD gold cases{lexnote}{extra}")
             res["unilemma"] = unilemma_baseline(iso, gold)
             _attach_note(res, needs)
@@ -629,8 +653,8 @@ def diagnose(rep: dict):
 
 def to_markdown(reports):
     lines = ["## Prompt evaluation", "",
-             "| Prompt | ISO | LP blocks | Clingo ok/fail | Rubric | Tests pass/total | Accuracy | Lemma acc | lingua-rules | Score | Status |",
-             "|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| Prompt | ISO | LP blocks | Clingo ok/fail | Rubric | Tests pass/total | Accuracy | Lemma acc | Lex floor | Rules-only | lingua-rules | Score | Status |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in reports:
         sig = sum(r.get("signals", {}).values()) if "signals" in r else 0
         t = r.get("test", {}) or {}
@@ -639,11 +663,13 @@ def to_markdown(reports):
         acell = f"{int(acc*100)}%" if acc is not None else "—"
         q = r.get("quality", {}) or {}
         qcell = f"{int(q['accuracy']*100)}%" if q.get("accuracy") is not None else "—"
+        floorcell = f"{int(q['lexicon_floor']*100)}%" if q.get("lexicon_floor") is not None else "—"
+        rocell = f"{int(q['rules_only']*100)}%" if q.get("rules_only") is not None else "—"
         lr = r.get("lingua_rules", {}) or {}
         lrcell = ("pass" if lr.get("passed") else "fail") if lr.get("ran") else ("n/a" if not lr.get("available") else "—")
         lines.append(f"| {r['prompt']} | {r.get('iso') or '?'} | {r.get('lp_blocks','-')} | "
                      f"{r.get('clingo_parsed','-')}/{r.get('clingo_failed','-')} | {sig}/4 | "
-                     f"{tcell} | {acell} | {qcell} | {lrcell} | {r.get('score','-')} | **{r.get('status','?')}** |")
+                     f"{tcell} | {acell} | {qcell} | {floorcell} | {rocell} | {lrcell} | {r.get('score','-')} | **{r.get('status','?')}** |")
     # per-prompt detail: LLM-test misses and lingua-rules outcomes
     detail = []
     for r in reports:
@@ -675,6 +701,12 @@ def to_markdown(reports):
               "how UD lemmatization accuracy is normally reported. The detail line also gives the "
               "**inflected-only** accuracy (hard cases where form ≠ lemma) and the **identity baseline** "
               "(a trivial `return form`), so the lift is visible. It drives the score and the pass/fail gate. "
+              "**Lex floor** is a do-nothing lemmatizer that only looks the form up in the supplied dev "
+              "lexicon (UD train split) — the accuracy any runnable class gets FOR FREE, since the grader's "
+              "skeleton loads that lexicon; a Lemma acc at or below Lex floor means the generated rules add "
+              "nothing (or, below it, destroyed correct lexicon hits). **Rules-only** re-scores the SAME "
+              "lemmatizer with the dev lexicon WITHHELD, isolating the model's own inlined morphology — the "
+              "cleanest measure of what the prompt + model actually contribute. "
               "**Accuracy** is the older Clingo-only driver test (fallback when only a Clingo lemmatizer is "
               "produced); Clingo validity and rubric are secondary signals. The **lingua-rules** column runs "
               "that project's own golden tests for the language when covered (grounding, not a gate)._"]
