@@ -76,6 +76,23 @@ jobs:
             BASE=$(gh pr view "$PR" --json baseRefName --jq .baseRefName)
             echo "base=$BASE" >> "$GITHUB_OUTPUT"
             git fetch -q origin "$BASE" || true
+            # The evaluator harness (scripts/) lives on the base branch. A prompt
+            # branch that predates the harness (or is merely behind) does NOT contain
+            # scripts/eval_prompt.py, so a `gh pr checkout` for a dispatch re-run would
+            # leave it missing and the run would die before producing a report. (The
+            # pull_request trigger is unaffected: it checks out the PR already merged
+            # with the base.) The eval-retry watcher re-runs via this same dispatch
+            # path, so without this a queued old-style MR could never drain. Overlay
+            # the base branch's scripts/ -- UNLESS this PR itself modifies scripts/
+            # (a harness PR), whose own version must be evaluated as-is.
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.pr }}" ]; then
+              if git diff --name-only "origin/$BASE"...HEAD -- scripts | grep -q .; then
+                echo "PR modifies scripts/; evaluating the PR's own harness."
+              else
+                echo "Overlaying base ($BASE) scripts/ onto the checked-out PR branch (branch predates/behind the harness)."
+                git checkout "origin/$BASE" -- scripts || true
+              fi
+            fi
           fi
 
       - name: Select prompts to evaluate
