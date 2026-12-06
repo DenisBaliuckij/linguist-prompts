@@ -73,19 +73,63 @@ def extract_lp_blocks(text: str):
 
 
 # --- reference lookup ------------------------------------------------------------
+# The reference ontologies the lab already has live BOTH in the repo (languages/*/*.json)
+# and on corpus-host under ~/unilemma-lab/ontologies/files (the GOLD base OntoLing.json +
+# per-language gold instances like OntoKon.json). LP_ONTO_REFS (os.pathsep-separated dirs)
+# overrides/extends the host default. All lookups fail soft when a dir is absent.
+def _reference_dirs():
+    dirs = [d.strip() for d in os.environ.get("LP_ONTO_REFS", "").split(os.pathsep) if d.strip()]
+    dirs.append("~/unilemma-lab/ontologies/files")
+    return [p for p in (os.path.expanduser(d) for d in dirs) if os.path.isdir(p)]
+
+
+def _iter_reference_jsons(repo_root: str):
+    paths = list(glob.glob(os.path.join(repo_root, "languages", "*", "*.json")))
+    for d in _reference_dirs():
+        paths += glob.glob(os.path.join(d, "*.json"))
+    seen, out = set(), []
+    for p in paths:
+        ap = os.path.abspath(p)
+        if ap not in seen:
+            seen.add(ap); out.append(p)
+    return sorted(out)
+
+
+def _load_json(path):
+    try:
+        obj = json.load(open(path, encoding="utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def find_reference_ontology(iso: str, repo_root: str, exclude: str = ""):
-    """Find an existing ontology instance for `iso` in the repo (languages/*/*.json with
-    meta.iso_code == iso). Returns (path, obj) or (None, None)."""
+    """Find an existing ontology INSTANCE for `iso` (meta.iso_code == iso), in the repo or
+    on host. Returns (path, obj) or (None, None)."""
     if not iso:
         return None, None
-    for path in sorted(glob.glob(os.path.join(repo_root, "languages", "*", "*.json"))):
+    for path in _iter_reference_jsons(repo_root):
         if exclude and os.path.abspath(path) == os.path.abspath(exclude):
             continue
-        try:
-            obj = json.load(open(path, encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        obj = _load_json(path)
+        if obj and str(obj.get("meta", {}).get("iso_code", "")).lower() == iso.lower():
+            return path, obj
+    return None, None
+
+
+def find_gold_template(repo_root: str):
+    """Find the GOLD OntoLing TEMPLATE (the general ontology of human language, e.g.
+    ontologies/files/OntoLing.json) — a reference ontology with GOLD modules but NO
+    per-language iso_code. Returns (path, obj) or (None, None)."""
+    for path in _iter_reference_jsons(repo_root):
+        base = os.path.basename(path).lower()
+        obj = _load_json(path)
+        if not obj:
             continue
-        if isinstance(obj, dict) and str(obj.get("meta", {}).get("iso_code", "")).lower() == iso.lower():
+        is_template_name = "ontoling" in base or "gold" in base
+        no_iso = not obj.get("meta", {}).get("iso_code")
+        has_gold_modules = any(m in obj for m in GOLD_TOP_MODULES)
+        if has_gold_modules and (is_template_name or no_iso):
             return path, obj
     return None, None
 
@@ -159,11 +203,24 @@ def compare_ontology(text: str, iso: str, repo_root: str, apply_gold_contract: b
         except Exception:  # noqa: BLE001
             pass
     elif apply_gold_contract:
-        res["target"] = "GOLD OntoLing structural contract (no per-language reference on host)"
-        present_mods = [m for m in GOLD_TOP_MODULES if m in obj]
-        if not present_mods:
-            res["missing"].append("all GOLD content modules (none of "
-                                  + "/".join(GOLD_TOP_MODULES[:4]) + "… present)")
+        tmpl_path, tmpl = find_gold_template(repo_root)
+        if tmpl is not None:
+            # diff against the real GOLD OntoLing template on host
+            res["target"] = f"GOLD OntoLing template {os.path.basename(tmpl_path)}"
+            miss_mods = sorted(set(_content_modules(tmpl)) - set(_content_modules(obj)))
+            if miss_mods:
+                res["missing"].append("GOLD modules: " + ", ".join(miss_mods))
+            miss_nodes = sorted(_node_names(tmpl, depth=1) - _node_names(obj, depth=1))
+            if miss_nodes:
+                head = ", ".join(miss_nodes[:12])
+                more = f" (+{len(miss_nodes) - 12} more)" if len(miss_nodes) > 12 else ""
+                res["missing"].append(f"{len(miss_nodes)} GOLD template node(s): {head}{more}")
+        else:
+            res["target"] = "GOLD OntoLing structural contract (no template/reference on host)"
+            present_mods = [m for m in GOLD_TOP_MODULES if m in obj]
+            if not present_mods:
+                res["missing"].append("all GOLD content modules (none of "
+                                      + "/".join(GOLD_TOP_MODULES[:4]) + "… present)")
         # absolute length contract only applies when there is no reference to size against
         if nlines < ONTO_MIN_LINES:
             res["wrong"].append(f"too short: {nlines} lines (< {ONTO_MIN_LINES} — likely lost information/truncated)")

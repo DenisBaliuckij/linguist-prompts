@@ -71,6 +71,26 @@ def test_ontology_invalid_json_flagged(tmp_path):
     assert any("not valid JSON" in w for w in res["wrong"])
 
 
+def test_ontology_against_gold_template_on_host(tmp_path, monkeypatch):
+    """With no per-language instance but a GOLD template present on a host ref dir
+    (LP_ONTO_REFS), a produced ontology is diffed against the template's modules."""
+    refs = tmp_path / "onto_refs"
+    refs.mkdir()
+    template = {
+        "meta": {"title": "GOLD OntoLing"},  # no iso_code -> it is the template
+        "Core_Foundations": {"Language": {}},
+        "Morphology": {"Noun": {}},
+        "Syntax": {"Word_Order": {}},
+    }
+    (refs / "OntoLing.json").write_text(json.dumps(template), encoding="utf-8")
+    monkeypatch.setenv("LP_ONTO_REFS", str(refs))
+    # produced ontology drops Syntax
+    out = '```json\n{"meta": {"iso_code": "xyz"}, "Core_Foundations": {}, "Morphology": {}}\n```'
+    res = EC.compare_ontology(out, "xyz", str(tmp_path), apply_gold_contract=True)
+    assert "template" in res["target"].lower()
+    assert any("Syntax" in m for m in res["missing"])
+
+
 def test_ontology_gold_at_top_level_flagged(tmp_path):
     out = '```json\n{"meta": {}, "GOLD_Specific_Morphological_Classes": {}, "Morphology": {}}\n```'
     res = EC.compare_ontology(out, "nolang", str(tmp_path), apply_gold_contract=True)
