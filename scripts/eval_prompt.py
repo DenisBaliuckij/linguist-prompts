@@ -34,6 +34,12 @@ try:
     import eval_quality  # lemmatization-quality test: execute the produced lemmatizer
 except Exception:  # noqa: BLE001
     eval_quality = None
+try:
+    import eval_compare  # ontology/rules conformance diff vs the reference on host
+except Exception:  # noqa: BLE001
+    eval_compare = None
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LLM_URL = os.environ.get("LLM_URL", "http://127.0.0.1:11434/v1/chat/completions")
 LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3.8:27b-mtp-128k")
@@ -528,7 +534,7 @@ def run_quality(model_output: str, iso) -> dict:
     return res
 
 
-def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool) -> dict:
+def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool, kind=None) -> dict:
     """One generate-and-score pass over a prompt. Returns a partial report dict;
     score_prompt runs this LP_RUNS times and keeps the best (see best-of-N there)."""
     r: dict = {}
@@ -536,6 +542,28 @@ def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool) -> dic
         out = call_llm(send_text, code_prefill=is_lemma)
     except Exception as e:  # noqa: BLE001
         r.update(status="llm_error", error=str(e)[:200], quality_acc=None, score=0)
+        return r
+    # Non-lemmatizer prompt (ontology / use-cases / rules): do NOT apply the lemmatization
+    # metric. Instead diff the produced artifact against the reference on host and report
+    # only what is wrong or missing (see eval_compare).
+    if not is_lemma:
+        r["llm_chars"] = len(out)
+        r["quality_acc"] = None
+        if eval_compare is None:
+            r.update(status="needs_work",
+                     compare={"kind": kind or "other", "target": "", "ok": False,
+                              "missing": ["comparator module unavailable"], "wrong": []})
+            r["score"] = 0
+            return r
+        if kind == "rules":
+            cmp = eval_compare.compare_rules(out, iso, LINGUA_RULES)
+        elif kind == "usecases":
+            cmp = eval_compare.compare_ontology(out, iso, REPO_ROOT, apply_gold_contract=False)
+        else:  # ontology (or unclassified non-lemmatizer) -> GOLD OntoLing contract
+            cmp = eval_compare.compare_ontology(out, iso, REPO_ROOT, apply_gold_contract=True)
+        r["compare"] = cmp
+        r["status"] = "ok" if cmp.get("ok") else "needs_work"
+        r["score"] = 100 if cmp.get("ok") else 0
         return r
     blocks = [b.strip() for b in CODE_BLOCK.findall(out) if b.strip()]
     r["llm_chars"] = len(out)
@@ -593,6 +621,10 @@ def score_prompt(path: str) -> dict:
     # model emits a runnable lemmatizer instead of burning the budget on reasoning; other
     # prompts (ontology / use-case templates) take the plain call.
     is_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
+    # Non-lemmatizer prompts are classified so the report compares them to the right host
+    # reference (ontology -> GOLD OntoLing / reference instance; rules -> lingua-rules).
+    kind = None if is_lemma else (eval_compare.classify(os.path.basename(path), prompt_text)
+                                  if eval_compare else "other")
     if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
         iso = _iso_from_path(path)
         iso_src = "path" if iso else ""
@@ -600,7 +632,7 @@ def score_prompt(path: str) -> dict:
         iso = GENERAL_DEMO_ISO
         iso_src = "demo"
     rep = {"prompt": os.path.basename(path), "iso": iso, "iso_src": iso_src,
-           "prompt_kind": "lemmatizer" if is_lemma else "other"}
+           "prompt_kind": "lemmatizer" if is_lemma else (kind or "other")}
     # Autonomous blocker-solving: wrap a lemmatizer prompt so the model declares the
     # language, performs every stage itself, inlines the data it needs, and emits the
     # standard Lemmatizer API (resolves the no-language / multi-stage / wrong-API blockers).
@@ -613,7 +645,7 @@ def score_prompt(path: str) -> dict:
     # lemmatizer accuracy, so a single unlucky draw does not define the prompt. The spread
     # across runs is reported for transparency. LP_RUNS defaults to 1 (single pass) unless set.
     runs_n = max(1, int(os.environ.get("LP_RUNS", "1") or 1))
-    attempts = [_evaluate_once(send_text, prompt_text, iso, is_lemma) for _ in range(runs_n)]
+    attempts = [_evaluate_once(send_text, prompt_text, iso, is_lemma, kind) for _ in range(runs_n)]
 
     def _rank(a):
         qa = a.get("quality_acc")
@@ -680,84 +712,83 @@ def diagnose(rep: dict):
     return crit, (fail["issue"] if fail else ""), (fail["fix"] if fail else "")
 
 
-def to_markdown(reports):
-    lines = ["## Prompt evaluation", "",
-             "| Prompt | ISO | LP blocks | Clingo ok/fail | Rubric | Tests pass/total | Accuracy | Lemma acc | Lex floor | Rules-only | lingua-rules | Score | Status |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
-    for r in reports:
-        sig = sum(r.get("signals", {}).values()) if "signals" in r else 0
-        t = r.get("test", {}) or {}
-        tcell = f"{t.get('passed','-')}/{t.get('total','-')}" if t.get("ran") else "—"
-        acc = t.get("accuracy")
-        acell = f"{int(acc*100)}%" if acc is not None else "—"
-        q = r.get("quality", {}) or {}
-        qcell = f"{int(q['accuracy']*100)}%" if q.get("accuracy") is not None else "—"
-        if r.get("runs", 1) > 1 and q.get("accuracy") is not None:
-            qcell += f" (best/{r['runs']})"
-        floorcell = f"{int(q['lexicon_floor']*100)}%" if q.get("lexicon_floor") is not None else "—"
-        rocell = f"{int(q['rules_only']*100)}%" if q.get("rules_only") is not None else "—"
-        lr = r.get("lingua_rules", {}) or {}
-        lrcell = ("pass" if lr.get("passed") else "fail") if lr.get("ran") else ("n/a" if not lr.get("available") else "—")
-        lines.append(f"| {r['prompt']} | {r.get('iso') or '?'} | {r.get('lp_blocks','-')} | "
-                     f"{r.get('clingo_parsed','-')}/{r.get('clingo_failed','-')} | {sig}/4 | "
-                     f"{tcell} | {acell} | {qcell} | {floorcell} | {rocell} | {lrcell} | {r.get('score','-')} | **{r.get('status','?')}** |")
-    # per-prompt detail: LLM-test misses and lingua-rules outcomes
-    detail = []
-    for r in reports:
-        if (r.get("test") or {}).get("detail"):
-            detail.append(f"- **{r['prompt']}** (LLM test): {r['test']['detail']}")
+def _pct(x):
+    return f"{int(round(x * 100))}%" if x is not None else "—"
+
+
+def _lemma_reason(r: dict) -> str:
+    """One short phrase why a lemmatizer prompt did not pass (for the failure line)."""
+    if r.get("status") == "llm_error":
+        return "model did not respond (llm_error/timeout)"
+    q = r.get("quality") or {}
+    if q.get("accuracy") is None:
+        return (q.get("detail") or r.get("what_wrong") or "not measurable (no runnable lemmatizer or no gold)")[:160]
+    return (r.get("what_wrong") or q.get("detail") or "below the pass bar")[:160]
+
+
+def _lemma_section(reports):
+    lines = ["### Lemmatizers — lemmatization success rate", "",
+             "| Prompt | ISO | Success rate | Status |", "|---|---|---|---|"]
+    for r in sorted(reports, key=lambda r: ((r.get("quality") or {}).get("accuracy") is None,
+                                            -((r.get("quality") or {}).get("accuracy") or 0))):
         q = r.get("quality") or {}
-        if q.get("detail"):
-            detail.append(f"- **{r['prompt']}** (lemmatization quality): {q['detail']}")
-        if r.get("iso_src") == "path":
-            detail.append(f"- **{r['prompt']}**: language inferred from the MR folder as `{r.get('iso')}` "
-                          "(the prompt declared none)")
-        if r.get("iso_src") == "demo":
-            detail.append(f"- **{r['prompt']}**: language-less template — evaluated on demo language "
-                          f"`{r.get('iso')}` (fill in a concrete language to be scored on it)")
-        if q.get("unilemma"):
-            u = q["unilemma"]
-            detail.append(f"- **{r['prompt']}** (universal lemmatizer baseline, unilemma): "
-                          f"{int(u['acc']*100)}% on the same {u['n']} gold cases")
-        if r.get("runs", 1) > 1:
-            if r.get("acc_runs"):
-                pct = ", ".join(f"{int(a*100)}%" for a in r["acc_runs"])
-                detail.append(
-                    f"- **{r['prompt']}** (stability over {r['runs']} runs): best "
-                    f"**{int(r['acc_best']*100)}%**, median {int(r['acc_median']*100)}%, "
-                    f"range {int(r['acc_min']*100)}–{int(r['acc_max']*100)}% "
-                    f"({r.get('runs_ok', 0)}/{r['runs']} produced a result); per-run "
-                    f"Lemma acc: {pct}. The reported Lemma acc is the best run.")
-            elif r.get("runs_ok") == 0:
-                detail.append(f"- **{r['prompt']}** (stability): all {r['runs']} runs "
-                              "returned llm_error (model did not respond).")
-        if r.get("status") != "ok" and r.get("what_wrong"):
-            failed = next((c["name"] for c in (r.get("diagnosis") or []) if not c["ok"]), "?")
-            detail.append(f"- **{r['prompt']}** — fails **{failed}**: {r['what_wrong']} → **fix:** {r['what_change']}")
-        lr = r.get("lingua_rules") or {}
-        if lr.get("ran"):
-            detail.append(f"- **{r['prompt']}** (lingua-rules): {'passed' if lr['passed'] else 'FAILED'} — {lr.get('summary','')}")
-    lines += ["", "_The primary criterion is the **generated lemmatizer and its quality**: **Lemma acc** "
-              "EXECUTES the produced lemmatizer against held-out gold `form→lemma` cases (a UD test split, "
-              "or inverted lingua-rules paradigms) and reports **standard token-level exact-match accuracy** "
-              "— every token counts, including uninflected ones a lemmatizer must return unchanged, matching "
-              "how UD lemmatization accuracy is normally reported. The detail line also gives the "
-              "**inflected-only** accuracy (hard cases where form ≠ lemma) and the **identity baseline** "
-              "(a trivial `return form`), so the lift is visible. It drives the score and the pass/fail gate. "
-              "**Lex floor** is a do-nothing lemmatizer that only looks the form up in the supplied dev "
-              "lexicon (UD train split) — the accuracy any runnable class gets FOR FREE, since the grader's "
-              "skeleton loads that lexicon; a Lemma acc at or below Lex floor means the generated rules add "
-              "nothing (or, below it, destroyed correct lexicon hits). **Rules-only** re-scores the SAME "
-              "lemmatizer with the dev lexicon WITHHELD, isolating the model's own inlined morphology — the "
-              "cleanest measure of what the prompt + model actually contribute. "
-              "**Accuracy** is the older Clingo-only driver test (fallback when only a Clingo lemmatizer is "
-              "produced); Clingo validity and rubric are secondary signals. The **lingua-rules** column runs "
-              "that project's own golden tests for the language when covered (grounding, not a gate). "
-              "Because the local reasoning model fluctuates run-to-run, each prompt is evaluated "
-              "**LP_RUNS** times and the **best** run is reported as Lemma acc; the per-run spread "
-              "(median and range) is in the details._"]
-    if detail:
-        lines += ["", "### Details", *detail]
+        acc = q.get("accuracy")
+        cell = _pct(acc)
+        if acc is not None and r.get("runs", 1) > 1:
+            cell += f" (best of {r['runs']})"
+        status = "✅ ok" if r.get("status") == "ok" else "❌ needs work"
+        lines.append(f"| {r['prompt']} | {r.get('iso') or '?'} | {cell} | {status} |")
+    fails = [r for r in reports if r.get("status") != "ok"]
+    if fails:
+        lines += ["", "**Why the ones marked “needs work” did not pass:**"]
+        for r in fails:
+            lines.append(f"- **{r['prompt']}** — {_lemma_reason(r)}")
+    lines += ["", "_Success rate = the produced lemmatizer EXECUTED against held-out gold "
+              "`form→lemma` cases (a UD test split, or inverted lingua-rules paradigms), "
+              "standard token-level exact-match accuracy. The model fluctuates run-to-run, so "
+              "each prompt is run `LP_RUNS` times and the best run is reported._"]
+    return lines
+
+
+def _compare_section(reports):
+    lines = ["### Ontologies / rules — conformance vs. the reference on host", ""]
+    for r in reports:
+        kind = r.get("prompt_kind", "other")
+        cmp = r.get("compare") or {}
+        iso = r.get("iso") or "?"
+        tgt = cmp.get("target") or "—"
+        if r.get("status") == "llm_error":
+            lines.append(f"- **{r['prompt']}** ({iso}, {kind}) — model did not respond (llm_error/timeout)")
+            continue
+        head = f"- **{r['prompt']}** ({iso}, {kind}) vs {tgt}:"
+        missing = cmp.get("missing") or []
+        wrong = cmp.get("wrong") or []
+        if not missing and not wrong:
+            note = cmp.get("note")
+            lines.append(head + (f" ℹ️ {note}" if note else " ✅ conforms — nothing missing or wrong"))
+            continue
+        lines.append(head)
+        for w in wrong:
+            lines.append(f"    - ⚠️ wrong: {w}")
+        for m in missing:
+            lines.append(f"    - ⚠️ missing: {m}")
+    lines += ["", "_Shows only what is **missing or wrong** relative to what the lab already has "
+              "on host: an ontology is diffed against its GOLD OntoLing reference instance when one "
+              "exists (else the GOLD structural contract); rules are diffed against lingua-rules "
+              "`rules/<iso>`. A conforming deliverable shows a single ✅ line._"]
+    return lines
+
+
+def to_markdown(reports):
+    lemmas = [r for r in reports if r.get("prompt_kind") == "lemmatizer"]
+    others = [r for r in reports if r.get("prompt_kind") != "lemmatizer"]
+    lines = ["## Prompt evaluation", ""]
+    if lemmas:
+        lines += _lemma_section(lemmas)
+    if others:
+        if lemmas:
+            lines.append("")
+        lines += _compare_section(others)
     return "\n".join(lines)
 
 
