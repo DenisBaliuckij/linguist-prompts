@@ -613,18 +613,36 @@ def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool, kind=N
     return r
 
 
+def _classify_prompt(basename: str, prompt_text: str):
+    """Decide how a prompt is evaluated: return (is_lemma, kind).
+
+    A prompt that classify() positively places as a non-lemmatizer deliverable
+    (ontology / use-case / rules) is evaluated on THAT path even when it mentions a
+    lemmatizer as its downstream goal -- e.g. "расширенная онтология ... предназначенная
+    для разработки rule-based лемматизатора" is an ontology prompt, not a lemmatizer one.
+    Only a prompt classify() cannot place falls back to the "mentions a lemmatizer"
+    heuristic (`lemmatiz`/`лемматиз`), which selects the lemmatizer code-prefill recipe.
+
+    is_lemma True  -> kind None (lemmatizer path: code-prefill + executed-accuracy score).
+    is_lemma False -> kind is the classify() verdict ('ontology'|'usecases'|'rules') or
+                      None (an unclassifiable, non-lemmatizer prompt -> reported as 'other').
+    """
+    mentions_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
+    detected = eval_compare.classify(basename, prompt_text) if eval_compare else None
+    is_lemma = mentions_lemma and detected is None
+    return is_lemma, (None if is_lemma else detected)
+
+
 def score_prompt(path: str) -> dict:
     prompt_text = open(path, encoding="utf-8", errors="replace").read()
     iso = (ISO_HINT.search(prompt_text) or [None, None])[1]
     iso_src = "prompt" if iso else ""
     # A lemmatizer-generation prompt gets the reasoning-model code-prefill recipe so the
     # model emits a runnable lemmatizer instead of burning the budget on reasoning; other
-    # prompts (ontology / use-case templates) take the plain call.
-    is_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
-    # Non-lemmatizer prompts are classified so the report compares them to the right host
-    # reference (ontology -> GOLD OntoLing / reference instance; rules -> lingua-rules).
-    kind = None if is_lemma else (eval_compare.classify(os.path.basename(path), prompt_text)
-                                  if eval_compare else "other")
+    # prompts (ontology / use-case templates) take the plain call. Non-lemmatizer prompts are
+    # classified so the report compares them to the right host reference (ontology -> GOLD
+    # OntoLing / reference instance; rules -> lingua-rules).
+    is_lemma, kind = _classify_prompt(os.path.basename(path), prompt_text)
     if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
         iso = _iso_from_path(path)
         iso_src = "path" if iso else ""
