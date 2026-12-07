@@ -150,3 +150,36 @@ def test_to_markdown_ontology_section_missing_wrong():
     assert "Ontologies / rules — conformance" in md
     assert "missing: top-level modules: Syntax" in md
     assert "conforms" in md
+
+
+# --- is_lemma vs classify() precedence (eval_prompt._classify_prompt) ----------------
+def test_classify_prompt_ontology_mentioning_lemmatizer_is_ontology():
+    """An ontology prompt that names a lemmatizer as its downstream goal is still an
+    ontology prompt (classify wins), NOT forced onto the lemmatizer path."""
+    text = ("Спроектировать расширенную ontology венгерского языка (Hungarian OntoLing), "
+            "предназначенную для разработки rule-based лемматизатора. Формат: валидный JSON.")
+    is_lemma, kind = EP._classify_prompt("Промпты для онтологии.txt", text)
+    assert is_lemma is False
+    assert kind == "ontology"
+
+
+def test_classify_prompt_usecases_mentioning_lemmatizer_is_usecases():
+    is_lemma, kind = EP._classify_prompt("usecases.md",
+                                         "Find use-cases for a лемматиз-based tool for this language.")
+    assert is_lemma is False
+    assert kind == "usecases"
+
+
+def test_classify_prompt_pure_lemmatizer_is_lemma():
+    """No ontology/use-case/rules signal + a lemmatizer mention -> lemmatizer path."""
+    is_lemma, kind = EP._classify_prompt("prompts.md",
+                                         "Write a Python lemmatizer for Hungarian that strips suffixes.")
+    assert is_lemma is True
+    assert kind is None
+
+
+def test_classify_prompt_plain_is_other():
+    """No lemmatizer mention and nothing classify can place -> not lemma, kind None."""
+    is_lemma, kind = EP._classify_prompt("notes.md", "Describe the phonology of Hungarian vowels.")
+    assert is_lemma is False
+    assert kind is None
