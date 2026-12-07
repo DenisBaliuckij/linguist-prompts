@@ -104,7 +104,10 @@ jobs:
           # Match prompt files by name in Latin OR Cyrillic (e.g. "Промпты …", "лемматизатор").
           NAME_RE='prompt|[Пп]ромпт|[Лл]емматиз'
           if [ -n "$PR" ] && [ "$SCOPE" != "all" ]; then
-            FILES=$(git diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE "$NAME_RE" | grep -ivE '\.(ya?ml|json|tsv|csv)$' || true)
+            # core.quotePath=false so non-ASCII (e.g. Cyrillic) filenames are emitted raw,
+            # not octal-escaped ("\320\237…"); otherwise the Cyrillic NAME_RE never matches
+            # and such prompt files are silently skipped under changed-scope.
+            FILES=$(git -c core.quotePath=false diff --name-only "origin/${{ steps.pr.outputs.base }}"...HEAD -- 'Prompts/**' 'languages/**' | grep -iE "$NAME_RE" | grep -ivE '\.(ya?ml|json|tsv|csv)$' || true)
           else
             FILES=$( { find Prompts -type f 2>/dev/null; find languages -type f 2>/dev/null | grep -iE "$NAME_RE"; } | sort -u | grep -ivE '\.(ya?ml|json|tsv|csv)$' )
           fi
