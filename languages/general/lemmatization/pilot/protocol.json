@@ -1,0 +1,45 @@
+{
+  "seed": 20261205,
+  "python": "3.11.9 (tags/v3.11.9:de54cf5, Apr  2 2024, 10:12:12) [MSC v.1938 64 bit (AMD64)]",
+  "packages": {
+    "PyYAML": "6.0.4",
+    "clingo": "5.8.3",
+    "lingua-rules": "0.1.0"
+  },
+  "languages": {
+    "bre": {
+      "treebank": "https://github.com/UniversalDependencies/UD_Breton-KEB",
+      "commit": "a9a40f525e226d9dde97c64f567b86b08e5563cf",
+      "files": [
+        "br_keb-ud-test.conllu"
+      ],
+      "split_sha256": {
+        "holdout": "1f3e0220f7c068831be4fbc955e701f3342711ca1caa28867b0011d14604822e",
+        "dev": "02a0fe9b0348eaa2cf41f7df97cf723270fd6966c19abd240a60fa25c9b667aa",
+        "holdout2": "52c463a2cb5c4767f86c483e3b15936f87a2779b5ff0cec988f0a34f34fea87e"
+      },
+      "excluded_sentences": 614,
+      "available_sentences": 270,
+      "selected_sentences": 29,
+      "selected_tokens": 307,
+      "blind_sha256": "d4d828c9fbac748ef0991913516567ae43c521ec981677d898b45d72bbadea56"
+    },
+    "quc": {
+      "treebank": "https://github.com/UniversalDependencies/UD_Kiche-IU",
+      "commit": "b8bbfd9273060600ba1331223ddc59d3a742800e",
+      "files": [
+        "quc_iu-ud-test.conllu"
+      ],
+      "split_sha256": {
+        "holdout": "57c615a069345cb0dce5d6795acde559c9e1d38519efbea364bfd24f568cbf1c",
+        "dev": "8f88170ecb77c295de2ecd1d3911c946b28de27516fd0ff334974be391d2e602",
+        "holdout2": "c5ec29d05a6834872131d16d441900ea9b64cb1e569ebb4a2b937180c74ee2e7"
+      },
+      "excluded_sentences": 767,
+      "available_sentences": 668,
+      "selected_sentences": 56,
+      "selected_tokens": 302,
+      "blind_sha256": "bcdf7dad6f90ca0580db12d8fa7fd06a50c8477c0cab591864549e3c3e3a278a"
+    }
+  }
+}
