@@ -5,6 +5,8 @@ for each stage and attach only the files listed under its inputs.
 
 ## 1. Building the Eastern Armenian morphological ontology
 
+[Run stage 1 separately with a cited Armenian source packet](ontology-prompt.md).
+
 **Purpose:** build a verifiable language-specific ontology from which a lemmatizer can take its rules, lemma conventions and lexical exceptions.
 
 ```text

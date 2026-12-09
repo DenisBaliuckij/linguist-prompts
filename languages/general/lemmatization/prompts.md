@@ -219,7 +219,7 @@ Apply `lemma_conventions` from the computational model, overridden by `{{languag
 - Do not forget the all-or-nothing rule for `irregular(...)`.
 - Do not query Clingo for `lemma/3` — the `.lp` files contain generation rules only.
 - Do not truncate `.lp` files; split into parts if needed.
-- Do not wrap code in Markdown.
+- Write raw source to files on disk. Use the response format below when returning files in chat or CI.
 
 ## Known limitations
 
@@ -227,7 +227,7 @@ In the module docstring: which sources are covered (which dictionaries, how many
 
 ## Output format
 
-Return the contents of every `.lp` file, `lang.yaml`, `features.yaml`, `{{language}}_lemmatizer.py`, and a report on the runs. No Markdown around the code. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
+Return the contents of every `.lp` file, `lang.yaml`, `features.yaml`, `{{language}}_lemmatizer.py`, and a report on the runs. In a text response, put the filename on its own line and the complete contents in a separate fenced block per file: use `clingo` for `.lp`, `yaml` for YAML and `python` for Python. Start with the generated `.lp` files so a text-only consumer can extract them. Markdown fences belong only to the response. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
 
 ## Connection to Prompts 4 and 5
 
@@ -253,4 +253,4 @@ Fill in only what the ontology and the grammars attest. Do not invent facts to m
 
 ## Final instruction
 
-When you are given the name of a language, first state its morphological and phonological typology in one short paragraph, then produce the full contents of every `.lp` file, of `lang.yaml` and `features.yaml`, of `{{language}}_lemmatizer.py`, and a report on the runs. Without Markdown around the code. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
+When you are given the name of a language, first state its morphological and phonological typology in one short paragraph, then produce the full contents of every `.lp` file, of `lang.yaml` and `features.yaml`, of `{{language}}_lemmatizer.py`, and a report on the runs. Use the response format above. In a text-only run, label unexecuted tests as `not computed`. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
