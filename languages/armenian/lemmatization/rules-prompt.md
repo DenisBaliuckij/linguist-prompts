@@ -2,7 +2,7 @@
 
 Generate the Clingo inflection rules for Modern Eastern Armenian from the read-only input below. This is the generation half of the [general stage-3 prompt](../../general/lemmatization/prompts.md). The reference language directory for the external comparison is `rules/hye`; deliver new files under `rules/hye_gen/`.
 
-Start the answer with the first output filename and a fenced `clingo` block containing its full ASP program. Emit each further .lp file the same way, followed by `lang.yaml` and `features.yaml` in fenced `yaml` blocks. In file-writing mode the files themselves contain raw source. Render actual Armenian inflection, treating examples in the instructions below only as format illustrations. Declare categories and feature values that occur in the supplied evidence. Ground a productive rule only for supported classes and list independently attested irregular cells. When execution is available, lint the files and generate the supplied paradigm cells. In a text-only run, report that execution was unavailable.
+Start the answer with the first output filename and a fenced `clingo` block containing its full ASP program. Emit each further .lp file the same way, followed by `lang.yaml` and `features.yaml` in fenced `yaml` blocks. In file-writing mode the files themselves contain raw source. Render actual Armenian inflection, treating examples in the instructions below only as format illustrations. Declare categories and feature values that occur in the supplied evidence. Compile each documented inflection class into class membership facts and generation rules; use `noun_class/2`, `verb_class/2` and `adj_class/2` for the corresponding categories. Keep class-conditioned alternations distinct from lexical exceptions. Ground a productive rule only for supported classes and list independently attested irregular cells. When execution is available, lint the files and generate the supplied paradigm cells. In a text-only run, report that execution was unavailable.
 
 #### `.lp` files
 
@@ -52,7 +52,9 @@ Selected records from Universal Dependencies Armenian-ArmTDP (ArmTDP team, Yerev
     "scope": "Selected attested paradigm cells for an independent test of generation",
     "sources": {
       "grammar": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/Case.md",
-      "train": "https://github.com/UniversalDependencies/UD_Armenian-ArmTDP/blob/a9715acf24ed8d75aaea31f12fe0465d6e6679dd/hy_armtdp-ud-train.conllu"
+      "train": "https://github.com/UniversalDependencies/UD_Armenian-ArmTDP/blob/a9715acf24ed8d75aaea31f12fe0465d6e6679dd/hy_armtdp-ud-train.conllu",
+      "degree": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/Degree.md",
+      "verbform": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/VerbForm.md"
     }
   },
   "Morphology": {
@@ -151,6 +153,34 @@ Selected records from Universal Dependencies Armenian-ArmTDP (ArmTDP team, Yerev
         "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
         "տանում",
         "social-00BP-00020IOV/6"
+      ],
+      [
+        "լավ",
+        "ADJ",
+        "Degree=Pos",
+        "լավ",
+        "social-00BP-00020IOU/19"
+      ],
+      [
+        "վճռել",
+        "VERB",
+        "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+        "վճռում",
+        "social-00BP-00020IP3/6"
+      ],
+      [
+        "աշխատել",
+        "VERB",
+        "Aspect=Imp|Subcat=Intr|VerbForm=Part|Voice=Mid",
+        "աշխատում",
+        "social-00BP-00020IP4/3"
+      ],
+      [
+        "վերհիշել",
+        "VERB",
+        "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+        "վերհիշում",
+        "social-00BP-00030IP6/10"
       ]
     ],
     "attested_cell_columns": [
@@ -159,6 +189,33 @@ Selected records from Universal Dependencies Armenian-ArmTDP (ArmTDP team, Yerev
       "features",
       "form",
       "train sentence/token"
+    ],
+    "verb_classes": [
+      {
+        "id": "el_imperfective_um",
+        "members": [
+          "աշխատել",
+          "վճռել",
+          "վերհիշել"
+        ],
+        "cell": "Aspect=Imp|VerbForm=Part",
+        "operation": "replace final ել with ում for the listed lemmas, retaining the attested voice and subcategorization for each member",
+        "source": "train: attested_cells; verbform: Part"
+      }
+    ],
+    "adjective_classes": [
+      {
+        "id": "qualitative_prefix_superlative",
+        "members": [
+          "խելացի"
+        ],
+        "cells": {
+          "Pos": "խելացի",
+          "Sup": "ամենախելացի"
+        },
+        "scope": "single-word superlative in the cited example; analytic variants have more than one token",
+        "source": "degree: Sup"
+      }
     ]
   }
 }

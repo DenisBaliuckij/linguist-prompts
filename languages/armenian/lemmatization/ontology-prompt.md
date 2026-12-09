@@ -103,6 +103,8 @@ Use these top-level modules of the lab's [published GOLD template description](h
 
 - The documented singular oblique forms for դպրոց include դպրոցի (dative), դպրոցից (ablative), դպրոցով (instrumental) and դպրոցում (locative). The dative of մայր is մոր. Keep these paradigms distinct.
 - Direct objects can carry nominative or dative morphological case in this annotation. Preserve the observed UD tag. The number inventory includes singular, plural and collective values.
+- [Degree](https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/Degree.md) gives the single-word superlative ամենախելացի for խելացի and also lists analytic alternatives. Keep multiword and single-word realizations separate.
+- [VerbForm](https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/VerbForm.md) describes the imperfective participle. Training rows below attest the final ել → ում alternation for the three listed verb lemmas. They do not establish that it applies to every verb ending in ել.
 - Each row below has a sentence and token ID in the training source. Use it as evidence for the given cell. Record unattested cells as gaps. These selected examples cannot establish corpus-wide frequencies.
 
 Selected records from Universal Dependencies Armenian-ArmTDP (ArmTDP team, Yerevan State University), `hy_armtdp-ud-train.conllu`, revision [a9715acf](https://github.com/UniversalDependencies/UD_Armenian-ArmTDP/blob/a9715acf24ed8d75aaea31f12fe0465d6e6679dd/hy_armtdp-ud-train.conllu). Adaptation: columns selected and ordered for this input. The adapted records are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
@@ -119,4 +121,8 @@ social-00BP-00020IOU	29	էին	եմ	AUX	Aspect=Imp|Mood=Ind|Number=Plur|Person=3
 social-00BP-00020IOU	33	անունը	անուն	NOUN	Animacy=Nhum|Case=Nom|Definite=Def|Number=Sing
 social-00BP-00020IOV	5	ինձ	ես	PRON	Case=Dat|Number=Sing|Person=1|PronType=Prs
 social-00BP-00020IOV	6	տանում	տանել	VERB	Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act
+social-00BP-00020IOU	19	լավ	լավ	ADJ	Degree=Pos
+social-00BP-00020IP3	6	վճռում	վճռել	VERB	Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act
+social-00BP-00020IP4	3	աշխատում	աշխատել	VERB	Aspect=Imp|Subcat=Intr|VerbForm=Part|Voice=Mid
+social-00BP-00030IP6	10	վերհիշում	վերհիշել	VERB	Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act
 ```

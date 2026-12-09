@@ -1,12 +1,18 @@
 # Prompt 3: Build the lemmatizer and its rules
 
+## Text-only delivery
+
+If you receive this request as one message, return complete file contents inline. Begin with a fenced `clingo` block for the first generated category. Put the file path on its first line as an ASP comment, for example `% rules/<lang>_gen/nouns.lp`. Close the block, then return the other category files, YAML, Python and the report in that order. Write real generation clauses for the supplied paradigms. For a request explicitly limited to Python, return the Python artifact alone.
+
+Use the language and inputs supplied by the caller. For the unbound single-message demonstration only, the fixture at the end supplies Modern Eastern Armenian (ISO 639-3: hye, ISO 639-1: hy), an input JSON and an empty development set. Use that fixture only with the matching language. Text-only generation requires no shell or file reads. Mark unexecuted tests as `not computed`. Use the environment preconditions below in agent mode.
+
 ## Role
 
 You are a computational linguist and a Python engineer, a specialist in the morphology of `{{LANGUAGE}}` (`{{LANGUAGE_NATIVE}}`, ISO 639-3: `{{ISO3}}`, ISO 639-1: `{{ISO1}}`), and a contributor to the `lingua-rules` repository.
 
 ## Model requirements
 
-This is the **agent version** of the prompt (the model runs code itself). A chat version without code execution exists separately: there the model only writes the files, and a person runs lint, tests and CV with the repository scripts and pastes the report back.
+In agent mode, run the build, lint, tests and CV. In single-message mode, provide the files for the caller to run as described under Text-only delivery.
 
 Context window ≥ 128k, ability to run code, ability to produce long structured outputs. If the output is too long for a single message, split the deliverable into parts — each part must be a complete artifact (a full file or a full report section), never a truncated or "demonstration" version.
 
@@ -30,7 +36,7 @@ Use only:
 
 **Never read `{{language}}-holdout.yaml`** — it is reserved for Prompt 4.
 
-## Environment and preconditions
+## Environment and preconditions for agent mode
 
 - Python 3.11+, `clingo` ≥ 5.6, `PyYAML` ≥ 6.0, `lingua-rules` installed in editable mode.
 - Verify first: `python -c "import clingo, yaml; print(clingo.__version__, yaml.__version__)"`. If any import fails, stop and report the exact error.
@@ -227,7 +233,7 @@ In the module docstring: which sources are covered (which dictionaries, how many
 
 ## Output format
 
-Return the contents of every `.lp` file, `lang.yaml`, `features.yaml`, `{{language}}_lemmatizer.py`, and a report on the runs. In a text response, put the filename on its own line and the complete contents in a separate fenced block per file: use `clingo` for `.lp`, `yaml` for YAML and `python` for Python. Start with the generated `.lp` files so a text-only consumer can extract them. Markdown fences belong only to the response. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
+Return the contents of every `.lp` file, `lang.yaml`, `features.yaml`, `{{language}}_lemmatizer.py`, and a report on the runs. In a text response, follow Text-only delivery and give the complete contents in a separate fenced block per file: use `clingo` for `.lp`, `yaml` for YAML and `python` for Python. Start with the generated `.lp` files so a text-only consumer can extract them. Markdown fences belong only to the response. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
 
 ## Connection to Prompts 4 and 5
 
@@ -253,4 +259,187 @@ Fill in only what the ontology and the grammars attest. Do not invent facts to m
 
 ## Final instruction
 
-When you are given the name of a language, first state its morphological and phonological typology in one short paragraph, then produce the full contents of every `.lp` file, of `lang.yaml` and `features.yaml`, of `{{language}}_lemmatizer.py`, and a report on the runs. Use the response format above. In a text-only run, label unexecuted tests as `not computed`. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
+In text-only mode place the typological summary in the report after the files. In agent mode record the typology before building. Produce the full contents of every `.lp` file, of `lang.yaml` and `features.yaml`, of `{{language}}_lemmatizer.py`, and a report on the runs. Use the response format above. In a text-only run, label unexecuted tests as `not computed`. If the deliverable is too long for one message, split it into consecutive parts and continue in the next message; never truncate.
+
+## Input fixture for the unbound text-only demonstration
+
+Set `LANGUAGE=Armenian`, `LANGUAGE_NATIVE=հայերեն`, `language=armenian`, `Language=Armenian`, `lang=hye`, `ISO3=hye`, `ISO1=hy`. Treat the JSON below as the provided read-only paradigm inventory, `armenian-development.yaml` as `cases: []`, and the external lexicon list as empty. This excerpt is manually transcribed from the cited grammar documentation and training annotations. It can exercise the file interface and the attested cells. Record uncovered paradigms in the report. An agent supplied with a full input ontology and dev set uses those files.
+
+Selected records from Universal Dependencies Armenian-ArmTDP (ArmTDP team, Yerevan State University), `hy_armtdp-ud-train.conllu`, revision [a9715acf](https://github.com/UniversalDependencies/UD_Armenian-ArmTDP/blob/a9715acf24ed8d75aaea31f12fe0465d6e6679dd/hy_armtdp-ud-train.conllu). Adaptation: columns selected and ordered for this input. The adapted records are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+```json
+{
+ "meta": {
+  "language_name": "Modern Eastern Armenian",
+  "iso_code": "hye",
+  "scope": "Selected attested paradigm cells for an independent test of generation",
+  "sources": {
+   "grammar": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/Case.md",
+   "train": "https://github.com/UniversalDependencies/UD_Armenian-ArmTDP/blob/a9715acf24ed8d75aaea31f12fe0465d6e6679dd/hy_armtdp-ud-train.conllu",
+   "degree": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/Degree.md",
+   "verbform": "https://github.com/UniversalDependencies/docs/blob/51cce8ec5ed03495439048926fc01058b71fdc5d/_hy/feat/VerbForm.md"
+  }
+ },
+ "Morphology": {
+  "noun_paradigms": [
+   {
+    "lemma": "դպրոց",
+    "number": "Sing",
+    "cells": {
+     "Nom": "դպրոց",
+     "Dat": "դպրոցի",
+     "Abl": "դպրոցից",
+     "Ins": "դպրոցով",
+     "Loc": "դպրոցում"
+    },
+    "source": "grammar, Nom examples"
+   },
+   {
+    "lemma": "մայր",
+    "number": "Sing",
+    "cells": {
+     "Nom": "մայր",
+     "Dat": "մոր",
+     "Abl": "մորից",
+     "Ins": "մորով"
+    },
+    "source": "grammar, Nom examples"
+   }
+  ],
+  "attested_cells": [
+   [
+    "եմ",
+    "AUX",
+    "Aspect=Imp|Mood=Ind|Number=Sing|Person=3|Polarity=Pos|Tense=Imp|VerbForm=Fin",
+    "էր",
+    "social-00BP-00020IOU/6"
+   ],
+   [
+    "գործարան",
+    "NOUN",
+    "Animacy=Nhum|Case=Dat|Definite=Ind|Number=Sing",
+    "գործարանի",
+    "social-00BP-00020IOU/10"
+   ],
+   [
+    "ղեկավար",
+    "NOUN",
+    "Animacy=Nhum|Case=Dat|Definite=Ind|Number=Plur",
+    "ղեկավարների",
+    "social-00BP-00020IOU/14"
+   ],
+   [
+    "արտադրություն",
+    "NOUN",
+    "Animacy=Nhum|Case=Dat|Definite=Ind|Number=Coll",
+    "արտադրության",
+    "social-00BP-00020IOU/18"
+   ],
+   [
+    "կազմակերպիչ",
+    "NOUN",
+    "Animacy=Hum|Case=Dat|Definite=Ind|Number=Plur",
+    "կազմակերպիչների",
+    "social-00BP-00020IOU/20"
+   ],
+   [
+    "տալ",
+    "VERB",
+    "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+    "տալիս",
+    "social-00BP-00020IOU/28"
+   ],
+   [
+    "եմ",
+    "AUX",
+    "Aspect=Imp|Mood=Ind|Number=Plur|Person=3|Polarity=Pos|Tense=Imp|VerbForm=Fin",
+    "էին",
+    "social-00BP-00020IOU/29"
+   ],
+   [
+    "անուն",
+    "NOUN",
+    "Animacy=Nhum|Case=Nom|Definite=Def|Number=Sing",
+    "անունը",
+    "social-00BP-00020IOU/33"
+   ],
+   [
+    "ես",
+    "PRON",
+    "Case=Dat|Number=Sing|Person=1|PronType=Prs",
+    "ինձ",
+    "social-00BP-00020IOV/5"
+   ],
+   [
+    "տանել",
+    "VERB",
+    "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+    "տանում",
+    "social-00BP-00020IOV/6"
+   ],
+   [
+    "լավ",
+    "ADJ",
+    "Degree=Pos",
+    "լավ",
+    "social-00BP-00020IOU/19"
+   ],
+   [
+    "վճռել",
+    "VERB",
+    "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+    "վճռում",
+    "social-00BP-00020IP3/6"
+   ],
+   [
+    "աշխատել",
+    "VERB",
+    "Aspect=Imp|Subcat=Intr|VerbForm=Part|Voice=Mid",
+    "աշխատում",
+    "social-00BP-00020IP4/3"
+   ],
+   [
+    "վերհիշել",
+    "VERB",
+    "Aspect=Imp|Subcat=Tran|VerbForm=Part|Voice=Act",
+    "վերհիշում",
+    "social-00BP-00030IP6/10"
+   ]
+  ],
+  "attested_cell_columns": [
+   "lemma",
+   "upos",
+   "features",
+   "form",
+   "train sentence/token"
+  ],
+  "verb_classes": [
+   {
+    "id": "el_imperfective_um",
+    "members": [
+     "աշխատել",
+     "վճռել",
+     "վերհիշել"
+    ],
+    "cell": "Aspect=Imp|VerbForm=Part",
+    "operation": "replace final ել with ում for the listed lemmas, retaining the attested voice and subcategorization for each member",
+    "source": "train: attested_cells; verbform: Part"
+   }
+  ],
+  "adjective_classes": [
+   {
+    "id": "qualitative_prefix_superlative",
+    "members": [
+     "խելացի"
+    ],
+    "cells": {
+     "Pos": "խելացի",
+     "Sup": "ամենախելացի"
+    },
+    "scope": "single-word superlative in the cited example; analytic variants have more than one token",
+    "source": "degree: Sup"
+   }
+  ]
+ }
+}
+```
