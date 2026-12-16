@@ -609,47 +609,22 @@ def _evaluate_once(send_text: str, prompt_text: str, iso, is_lemma: bool, kind=N
     return r
 
 
-# A prompt PRODUCES a runnable lemmatizer (vs. merely mentioning one as a downstream goal)
-# when it instructs the model to build lemmatizer CODE: an explicit Lemmatizer API, a Python
-# lemmatizer, a named "Artifact B", or an imperative "build/write ... a lemmatizer". Deliberately
-# excludes purpose phrases like "для разработкИ ... лемматизатора" (an ontology built FOR a
-# lemmatizer, e.g. PR #17), which name a lemmatizer without asking the model to write one.
-_WANTS_LEMMATIZER = re.compile(
-    r"class\s+Lemmatizer\b"
-    r"|def\s+lemmatize\b"
-    r"|python\s+lemmatiz"
-    r"|lemmatiz\w*\.py\b"
-    r"|\bartifact\s+b\b"
-    r"|\b(?:build|write|produce|implement|create|generate)\b[^.\n]{0,24}\blemmatiz"
-    r"|\b(?:созда|напиш|постро|реализ|сдела|сгенериру)\w*\b[^.\n]{0,24}лемматиз",
-    re.I)
+def _detect(basename: str, prompt_text: str) -> dict:
+    """What the prompt PRODUCES (see eval_compare.detect_prompt_kind): lemmatizer and/or an
+    ontology/use-case/rules artifact, or an evaluation/refinement STAGE prompt."""
+    if eval_compare is None:
+        lem = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
+        return {"lemma": lem, "compare": None, "stage": None, "kind": "lemmatizer" if lem else "other",
+                "reason": "comparator module unavailable: keyword fallback"}
+    return eval_compare.detect_prompt_kind(basename, prompt_text)
 
 
 def _classify_prompt(basename: str, prompt_text: str):
-    """Decide how a prompt is evaluated: return (is_lemma, compare_kind).
-
-    The two axes are independent, so a prompt can be BOTH:
-      * is_lemma     -- the prompt asks the model to produce a runnable lemmatizer
-                        (_WANTS_LEMMATIZER), OR it mentions a lemmatizer and classify()
-                        cannot place it as anything else (a plain lemmatizer prompt).
-                        Selects the code-prefill recipe + executed-accuracy score.
-      * compare_kind -- classify()'s verdict 'ontology'|'usecases'|'rules' (or None): the
-                        prompt also yields that artifact, which is diffed against the host
-                        reference. Independent of is_lemma.
-
-    is_lemma + compare_kind  -> DUAL: a prompt that builds a lemmatizer AND an
-      ontology/rules/use-case artifact (e.g. "Artifact A — lingua-rules; Artifact B — a
-      Python lemmatizer"). The report shows BOTH its success rate and its conformance diff.
-    is_lemma only (compare_kind None)  -> plain lemmatizer prompt.
-    compare_kind only (not is_lemma)   -> ontology/use-case/rules prompt that merely names a
-      lemmatizer as its goal (e.g. PR #17) -> conformance diff only, no meaningless lemma run.
-    neither                            -> reported as 'other'.
-    """
-    mentions_lemma = bool(re.search(r"lemmatiz|лемматиз", prompt_text, re.I))
-    detected = eval_compare.classify(basename, prompt_text) if eval_compare else None
-    wants_lemmatizer = bool(_WANTS_LEMMATIZER.search(prompt_text))
-    is_lemma = wants_lemmatizer or (mentions_lemma and detected is None)
-    return is_lemma, detected
+    """(is_lemma, compare_kind) -- kept for callers/tests; the two axes are independent:
+    is_lemma = the prompt asks for a runnable lemmatizer; compare_kind = the ontology /
+    use-case / rules artifact it also produces (DUAL when both)."""
+    d = _detect(basename, prompt_text)
+    return d["lemma"], d["compare"]
 
 
 def _run_compare(out: str, iso, kind):
@@ -686,7 +661,8 @@ def score_prompt(path: str) -> dict:
     # prompts (ontology / use-case templates) take the plain call. Non-lemmatizer prompts are
     # classified so the report compares them to the right host reference (ontology -> GOLD
     # OntoLing / reference instance; rules -> lingua-rules).
-    is_lemma, compare_kind = _classify_prompt(os.path.basename(path), prompt_text)
+    det = _detect(os.path.basename(path), prompt_text)
+    is_lemma, compare_kind = det["lemma"], det["compare"]
     if not iso and LP_AUTO:  # autonomous: infer the language from the languages/<lang>/ folder
         iso = _iso_from_path(path)
         iso_src = "path" if iso else ""
@@ -694,7 +670,19 @@ def score_prompt(path: str) -> dict:
         iso = GENERAL_DEMO_ISO
         iso_src = "demo"
     rep = {"prompt": os.path.basename(path), "iso": iso, "iso_src": iso_src,
-           "prompt_kind": "lemmatizer" if is_lemma else (compare_kind or "other")}
+           "prompt_kind": "lemmatizer" if is_lemma else (compare_kind or ("stage" if det["stage"] else "other")),
+           "detected_kind": det["kind"], "detected_reason": det["reason"]}
+    # An evaluation / refinement STAGE prompt (Prompt 4 / Prompt 5) runs or fixes artifacts that
+    # earlier stages produced (the lemmatizer, the holdout set, the error report). On its own it
+    # yields no lemmatizer/ontology to score, so it is listed with its type instead of being sent
+    # to the model and failed for "no lemmatize callable".
+    # The same holds for a prompt with no recognised deliverable (notes, requirements, a
+    # grammar-checking prompt): there is no lemmatizer / ontology / use-case / rules output to
+    # score, so it is listed instead of being diffed against an ontology and failed.
+    if det["stage"] or not (is_lemma or compare_kind):
+        rep.update(status="skipped", stage=det["stage"] or "other", quality_acc=None, score=0, runs=0)
+        rep["diagnosis"], rep["what_wrong"], rep["what_change"] = [], "", ""
+        return rep
     # Autonomous blocker-solving: wrap a lemmatizer prompt so the model declares the
     # language, performs every stage itself, inlines the data it needs, and emits the
     # standard Lemmatizer API (resolves the no-language / multi-stage / wrong-API blockers).
@@ -852,12 +840,27 @@ def _compare_section(reports):
     return lines
 
 
+def _type_section(reports):
+    lines = ["### How each prompt was classified", "",
+             "| Prompt | Detected type | Why |", "|---|---|---|"]
+    for r in reports:
+        why = (r.get("detected_reason") or "").replace("|", "\\|")
+        lines.append(f"| {r['prompt']} | {r.get('detected_kind') or r.get('prompt_kind', '?')} | {why} |")
+    lines += ["", "_The type comes from what the prompt asks the model to PRODUCE (its title, "
+              "purpose/task lines and output declarations), not from artifacts it merely lists as "
+              "inputs or names as a downstream goal. Evaluation / refinement stage prompts consume "
+              "artifacts from earlier stages, so they are not run standalone._"]
+    return lines
+
+
 def to_markdown(reports):
     # A prompt appears in the lemmatizer section when it produces a lemmatizer, and in the
     # conformance section when it produces an ontology/rules/use-case artifact (it has a
     # `compare`). A DUAL prompt does both, so it is listed in BOTH sections.
+    stages = [r for r in reports if r.get("status") == "skipped"]
     lemmas = [r for r in reports if r.get("prompt_kind") == "lemmatizer"]
-    others = [r for r in reports if r.get("prompt_kind") != "lemmatizer" or r.get("compare")]
+    others = [r for r in reports if r.get("status") != "skipped"
+              and (r.get("prompt_kind") != "lemmatizer" or r.get("compare"))]
     lines = ["## Prompt evaluation", ""]
     if lemmas:
         lines += _lemma_section(lemmas)
@@ -865,6 +868,19 @@ def to_markdown(reports):
         if lemmas:
             lines.append("")
         lines += _compare_section(others)
+    if stages:
+        if lemmas or others:
+            lines.append("")
+        lines += ["### Not evaluated standalone", ""]
+        for r in stages:
+            if r.get("stage") in ("evaluation", "refinement"):
+                lines.append(f"- **{r['prompt']}** — {r.get('stage')} stage: needs the artifacts of the "
+                             "earlier stages (lemmatizer, holdout set, error report); not scored on its own.")
+            else:
+                lines.append(f"- **{r['prompt']}** — no deliverable this pipeline can score (not a "
+                             "lemmatizer / ontology / use-case / rules generator).")
+    if reports:
+        lines += [""] + _type_section(reports)
     return "\n".join(lines)
 
 
@@ -881,7 +897,7 @@ def main():
     open(args.out, "w", encoding="utf-8").write(md)
     print(md)
     # hard gate: any prompt that produced no valid lemmatizer fails CI
-    sys.exit(1 if any(r.get("status") != "ok" for r in reports) else 0)
+    sys.exit(1 if any(r.get("status") not in ("ok", "skipped") for r in reports) else 0)
 
 
 if __name__ == "__main__":

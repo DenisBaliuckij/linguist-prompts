@@ -274,14 +274,168 @@ def compare_rules(text: str, iso: str, lingua_root: str):
     return res
 
 
-def classify(prompt_basename: str, prompt_text: str):
-    """'ontology' | 'rules' | 'usecases' | None for a non-lemmatizer prompt."""
+# ---------------------------------------------------------------------------------------
+# Prompt-type detection by DELIVERABLE (what the prompt asks the model to produce), not by
+# keyword mentions. Prompts routinely NAME other artifacts as inputs ("russian_lemmatizer.py
+# (Read-only)", "Input C: GOLD OntoLing ontology") or as the downstream purpose ("use-cases
+# to evaluate a lemmatizer", "для разработки лемматизатора"); those mentions must not decide
+# the type. Evidence is taken only from deliverable zones of each stage of the prompt:
+#   * the stage title (markdown heading / first line), with purpose clauses cut off,
+#   * Purpose/Назначение/Goal lines, Role/"You are"/"Your task" sentences and imperative
+#     production lines (build/generate/write/... the OBJECT of the verb only),
+#   * "Artifact A/B — ..." output declarations and a lemmatizer API to implement,
+#   * the file name.
+# Lines that declare INPUTS (read-only / inputs / attached / you have ...) are ignored.
+# Stage prompts that EVALUATE an existing lemmatizer (Prompt 4) or REFINE it from an error
+# report (Prompt 5) consume earlier artifacts and are reported as such, not scored.
+# ---------------------------------------------------------------------------------------
+_N_LEM = r"lemmatiz(?:er|ator)s?\b|лемматизатор\w*|_lemmatizer\.py\b|\bLemmatizer\b"
+_N_ONTO = r"onth?olog\w*|онтолог\w*|ontoling|\bonto[\w{}]*\.json\b"
+_N_UC = (r"use[- ]?cases?\b|юзкейс\w*|gold\b[^.;\n]{0,40}?\b(?:pairs|sets?|dataset)\b"
+         r"|\bdevelopment\s*(?:\+|and|и)\s*holdout\b")
+_N_RULES = r"lingua-?rules|lingrules|\.lp\b|\bclingo\b|\basp\s+rules|\b(?:inflection|grammar)\s+rules?\b"
+_NOUNS = (("ontology", _N_ONTO), ("usecases", _N_UC), ("rules", _N_RULES))
+_EVAL = r"\bevaluat\w*|\bassess\w*|\baudit\w*|\bQA\b|\bоценк\w*"
+_REFINE = r"\brefine\w*|\brefinement\b|\biterat\w*|\bdiagnos\w*|\bдоработ\w*|\bисправ\w*|\bfix(?:es|ing)?\b"
+_STAGE_CTX = r"lemmatiz|лемматиз|report|отч[её]т|error|ошиб|holdout|prompt\s*[34]|промпт\w*\s*[34]|metric|accuracy"
+_VERB = (r"\b(?:build(?:ing)?|generat(?:e|es|ing)|writ(?:e|es|ing)|implement(?:ing)?|creat(?:e|es|ing)|"
+         r"produc(?:e|es|ing)|develop(?:ing)?|construct(?:ing)?|design(?:ing)?|output|extract(?:ing)?|"
+         r"prepar(?:e|ing)|find(?:ing)?|collect(?:ing)?|"
+         r"созда\w*|напиш\w*|напис\w*|постро\w*|реализ\w*|сдела\w*|сгенерир\w*|генерир\w*|"
+         r"разработ\w*|спроектир\w*|подготов\w*|составь|состав\w*|извлек\w*|найд\w*|собер\w*)\b")
+_PURPOSE = r"(?:\bfor\b|\bдля\b|\bto\b|\bso that\b|чтобы|in order|used (?:later )?to|suitable)\s*$"
+_OBJ_STOP = re.compile(r"[,.;:!?]|\s(?:for|to|that|so|from|using|with|suitable|which|для|чтобы|из|на основе|по)\s", re.I)
+_INPUT_LINE = re.compile(r"read-?only|\binputs?\b|\binput\s+[a-z]\b|attached|\byou have\b|\bgiven\b|"
+                         r"на вход|входн|вложен|прилож\w* файл", re.I)
+_STAGE_HEAD = re.compile(r"^#{1,3}\s*(?:(?:prompt|промпт|stage|этап)\s*\d+|\d+\.)", re.I | re.M)
+_PROMPT_HEAD = re.compile(r"^(?:#{1,3}\s*)?(?:prompt|промпт|stage|этап)\s*\d+\s*[.:]?", re.I | re.M)
+_ZONE_LINE = re.compile(r"^\s*(?:\*\*)?(?:purpose|назначение|goal|цель|task|задача)\b|^\s*you are\b|"
+                        r"^\s*ты\s|your (?:task|job|only job)|(?:ваша|твоя)(?: текущая)? задача|^\s*###?\s*artifact\s+[a-z]\b", re.I)
+
+
+def _objects(line):
+    """Text right after each production verb (its object), cut at punctuation / purpose words;
+    verbs preceded by a purpose marker ("for building a lemmatizer", "для разработки ...") skip."""
+    out = []
+    for m in re.finditer(_VERB, line, re.I):
+        if re.search(_PURPOSE, line[max(0, m.start() - 24):m.start()], re.I):
+            continue
+        rest = line[m.end():m.end() + 90]
+        stop = _OBJ_STOP.search(rest)
+        out.append(rest[:stop.start()] if stop else rest)
+    return out
+
+
+def _segment_kinds(title, zone_lines, body_lines):
+    """-> (artifact kinds in order, lemma?, stage, evidence list) for ONE stage of a prompt."""
+    ev, kinds, lemma, stage = [], [], False, None
+    core = re.split(r"\s(?:for|для|so that|чтобы|suitable)\s", title, maxsplit=1, flags=re.I)[0]
+    zone = " ".join([title] + zone_lines)
+    # 1) stage prompts: evaluation of / refinement from an existing lemmatizer's results.
+    #    A title that itself orders a deliverable ("Build gold use-cases (development + holdout)")
+    #    is never a stage prompt.
+    produces = any(re.search(_N_LEM, o, re.I) or any(re.search(rx, o, re.I) for _, rx in _NOUNS)
+                   for o in _objects(core))
+    if produces:
+        pass
+    elif re.search(_REFINE, core, re.I) and re.search(_STAGE_CTX, zone, re.I):
+        stage = "refinement"   # checked first: a refinement prompt names the evaluation report it reads
+    elif re.search(_EVAL, core, re.I) and re.search(_STAGE_CTX, zone, re.I):
+        stage = "evaluation"
+    elif not core.strip() or core.strip().startswith(("You are", "Ты ")):
+        role = " ".join([title] + zone_lines[:3])
+        if re.search(r"diagnos\w+ engineer|analy[sz]e the (?:\w+ )?(?:evaluation|error) report|implement[^.]{0,40}fix", role, re.I):
+            stage = "refinement"
+        elif re.search(r"evaluation engineer|qa auditor|perform an?\b[^.]{0,40}evaluat", role, re.I):
+            stage = "evaluation"
+    if stage:
+        ev.append(f"{stage} stage: '{title[:70]}'")
+        return kinds, False, stage, ev
+    # 2) artifacts named in the title (purpose clause cut off)
+    def note(kind, where):
+        if kind not in kinds:
+            kinds.append(kind)
+            ev.append(f"{kind}: {where}")
+    if re.search(_N_LEM, core, re.I) and not re.search(_N_UC, core, re.I):
+        lemma = True; ev.append(f"lemmatizer: title '{title[:70]}'")
+    for k, rx in _NOUNS:
+        if re.search(rx, core, re.I):
+            note(k, f"title '{title[:70]}'")
+    # 3) objects of production verbs in deliverable lines (inputs ignored)
+    for line in [title] + zone_lines + body_lines:
+        if _INPUT_LINE.search(line):
+            continue
+        arts = [m.group(1) for m in re.finditer(r"\bartifact\s+[a-z]\s*[—–:-]+\s*([^;\n]{0,80})", line, re.I)]
+        objs = arts + (_objects(line) if line is not title else [])
+        for o in objs:
+            if re.search(_N_LEM, o, re.I) and not re.search(_N_UC, o, re.I):
+                if not lemma:
+                    ev.append(f"lemmatizer: produces '{o.strip()[:60]}'")
+                lemma = True
+            for k, rx in _NOUNS:
+                if re.search(rx, o, re.I):
+                    note(k, f"produces '{o.strip()[:60]}'")
+    return kinds, lemma, stage, ev
+
+
+def detect_prompt_kind(prompt_basename: str, prompt_text: str) -> dict:
+    """Decide what a prompt produces. Returns
+       {"lemma": bool, "compare": 'ontology'|'usecases'|'rules'|None,
+        "stage": 'evaluation'|'refinement'|None, "kind": human label, "reason": str}"""
+    text = prompt_text or ""
     b = (prompt_basename or "").lower()
-    t = (prompt_text or "").lower()
-    if "ontolog" in b or "ontolog" in t[:600] or "gold ontoling" in t:
-        return "ontology"
-    if "use-case" in b or "use case" in b or "usecase" in b or "юзкейс" in t or "use-cases" in t[:400]:
-        return "usecases"
-    if re.search(r"\.lp\b|clingo|lingua-rules|lingrules|grammar rule", t):
-        return "rules"
-    return None
+    heads = [m.start() for m in _STAGE_HEAD.finditer(text)]
+    named = [m.start() for m in _PROMPT_HEAD.finditer(text)]
+    if named:   # a file of "Prompt N" stages: numbered sections inside them are not stages
+        heads = named
+    bounds = [0] + [h for h in heads if h > 0] + [len(text)]
+    segments = [text[a:z] for a, z in zip(bounds, bounds[1:]) if text[a:z].strip()]
+    lemma, kinds, stages, ev = False, [], [], []
+    for seg in segments:
+        lines = [l.strip() for l in seg.splitlines() if l.strip()]
+        if not lines:
+            continue
+        title = re.sub(r"^#+\s*|\*\*|`", "", lines[0]).strip()
+        if re.search(r"\breport\b|отч[её]т", title, re.I) and not _objects(title):
+            continue   # an embedded OUTPUT (e.g. "Prompt 4 report"), not an instruction stage
+        zone = [re.sub(r"\*\*|`", "", l) for l in lines[1:40] if _ZONE_LINE.search(l)]
+        if len(lines) > 1 and lines[0].startswith("#") and lines[1].lower().startswith(("you are", "ты ")):
+            zone.insert(0, lines[1])
+        body = [re.sub(r"\*\*|`", "", l) for l in lines[1:] if re.match(r"^\s*(?:[-*\d.)]+\s*)?" + _VERB, l, re.I)]
+        if re.search(r"class\s+\w*Lemmatizer\b|def\s+lemmatize\b", seg) and not _INPUT_LINE.search(seg[:200]):
+            body.append("implement Lemmatizer class")
+        k, lm, st, e = _segment_kinds(title, zone, body)
+        lemma = lemma or lm
+        kinds += [x for x in k if x not in kinds]
+        if st:
+            stages.append(st)
+        ev += e
+    # 4) file name (weak signal, only when the text gave no artifact)
+    if not kinds and not lemma and not stages:
+        if re.search(r"onto", b):
+            kinds.append("ontology"); ev.append("ontology: file name")
+        elif re.search(r"use.?cases?|юзкейс", b):
+            kinds.append("usecases"); ev.append("usecases: file name")
+        elif re.search(r"lingrules|rules|\.lp$", b):
+            kinds.append("rules"); ev.append("rules: file name")
+        elif re.search(r"lemmatiz|лемматиз", b):
+            lemma = True; ev.append("lemmatizer: file name")
+    ev.sort(key=lambda e: (not e.startswith("lemmatizer"), e.startswith(("evaluation", "refinement"))))
+    compare = kinds[0] if kinds else None
+    if lemma and compare:
+        label = f"lemmatizer + {compare}"
+    elif lemma:
+        label = "lemmatizer"
+    elif compare:
+        label = compare
+    elif stages:
+        label = f"{stages[0]} stage (consumes earlier artifacts)"
+    else:
+        label = "other"
+    return {"lemma": lemma, "compare": compare, "stage": None if (lemma or compare) else (stages[0] if stages else None),
+            "kind": label, "reason": "; ".join(ev[:4]) or "no deliverable recognised"}
+
+
+def classify(prompt_basename: str, prompt_text: str):
+    """'ontology' | 'rules' | 'usecases' | None: the non-lemmatizer artifact a prompt PRODUCES."""
+    return detect_prompt_kind(prompt_basename, prompt_text)["compare"]
